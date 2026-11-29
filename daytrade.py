@@ -475,13 +475,22 @@ class Live:
 
 
 def live():
+    status = os.environ.get("SEND_STATUS") == "1"  # 每天只發一次開盤前狀態（workflow 控制）
     if not PARAMS_FILE.exists():
         print("還沒有 daytrade_params.json，請先跑一次當沖策略篩選")
+        if status:
+            S.send_telegram("⚡ 今日當沖：還沒有篩選結果，今天不發當沖訊號")
         return
     enabled = {k: v["params"] for k, v in json.loads(PARAMS_FILE.read_text(encoding="utf-8")).get("strategies", {}).items()}
     if not enabled:
         print("沒有任何當沖策略通過篩選，今天不發訊號")
+        if status:
+            S.send_telegram("⚡ 今日當沖：沒有策略通過篩選，今天不發當沖訊號（ETF 折溢價、波段照常）")
         return
+    if status:
+        S.send_telegram("\n".join(["⚡ 今日當沖啟用（09:00–13:15 盯盤）："]
+                                  + [f"・{NAMES[k]}：{label(k, v)}" for k, v in enabled.items()]
+                                  + ["訊號出現才會通知，沒訊號代表條件沒到"]))
     sectors = S.load_sectors()
     S.load_best_params()
     codes = sorted({c for cs in sectors.values() for c in cs})
