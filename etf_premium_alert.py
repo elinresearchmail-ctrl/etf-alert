@@ -155,6 +155,7 @@ def sync_subscribers():
     except Exception as e:
         print("getUpdates error:", e)
         return
+    lookups = 0
     for u in res.get("result", []):
         STATE["offset"] = u["update_id"] + 1
         msg = u.get("message") or {}
@@ -171,9 +172,28 @@ def sync_subscribers():
                 elif not INVITE_CODE or (len(parts) > 1 and parts[1] == INVITE_CODE):
                     STATE["subs"].append(chat)
                     tg("sendMessage", {"chat_id": chat, "text":
-                        "✅ 加入成功！\n平日 09:00–11:00 主動式 ETF 折溢價超過門檻時會通知你。\n不想收了輸入 /stop"})
+                        "✅ 加入成功！\n平日盤中會收到：主動式 ETF 折溢價、當沖訊號；收盤後：波段掃描、實測成績、成分股調整。"
+                        "\n輸入股票代號（例如 2330）可以查詢個股狀態。\n不想收了輸入 /stop"})
                 else:
                     tg("sendMessage", {"chat_id": chat, "text": "請用朋友給你的 QR code 加入。"})
+            elif re.fullmatch(r"(/q\s*)?\d{4,6}[A-Za-z]?", text) and (
+                    chat in STATE["subs"] or (CHAT_ID and str(chat) == str(CHAT_ID))):
+                code = re.sub(r"^/q\s*", "", text).upper()
+                if lookups >= 10:
+                    tg("sendMessage", {"chat_id": chat, "text": f"查詢太多筆了，{code} 請稍後再查一次"})
+                    continue
+                lookups += 1
+                try:
+                    import lookup  # 需要 pandas／yfinance，只在有人查詢時才載入
+                    reply = lookup.lookup(code)
+                except Exception as e:
+                    print("lookup error:", repr(e))
+                    reply = f"查詢 {code} 失敗，請稍後再試"
+                tg("sendMessage", {"chat_id": chat, "text": reply[:3900]})
+            elif cmd in ("/help", "/q"):
+                tg("sendMessage", {"chat_id": chat, "text":
+                    "🔎 直接輸入股票代號（例如 2330）就會回覆：現價、漲跌停、均線位置、族群階段、"
+                    "台灣50換股預估、今天的當沖紀錄、波段持股。"})
             elif cmd == "/stop":
                 if chat in STATE["subs"]:
                     STATE["subs"].remove(chat)
@@ -420,6 +440,7 @@ def run_loop():
 
     # 等到開盤
     while now() < now().replace(hour=START[0], minute=START[1], second=0):
+        sync_subscribers()  # 開盤前也能查詢
         time.sleep(20)
 
     while now() < now().replace(hour=END[0], minute=END[1], second=0):

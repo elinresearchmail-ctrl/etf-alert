@@ -47,7 +47,20 @@ def cap_stop(entry: float, stop: float, side: int) -> float:
     """停損距離最多 4.5%。"""
     return max(stop, entry * (1 - MAX_STOP)) if side == 1 else min(stop, entry * (1 + MAX_STOP))
 PARAMS_FILE = S.ROOT / "daytrade_params.json"
-STATE_FILE = S.ROOT / "daytrade_state.json"   # 盤中狀態（重啟時接續，不重發、不漏出場）
+STATE_FILE = S.ROOT / "daytrade_state.json"
+JOURNAL = S.ROOT / "journal" / "daytrade.csv"   # 每筆當沖訊號的實際結果（盤後報告、週報用）
+JOURNAL_COLS = ["日期", "策略", "代號", "名稱", "方向", "進場時間", "進場價", "出場時間", "出場價", "報酬", "扣成本報酬", "原因"]
+
+
+def journal_append(row: dict):
+    import csv
+    JOURNAL.parent.mkdir(exist_ok=True)
+    new = not JOURNAL.exists()
+    with JOURNAL.open("a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=JOURNAL_COLS)
+        if new:
+            w.writeheader()
+        w.writerow(row)   # 盤中狀態（重啟時接續，不重發、不漏出場）
 MIN_STOP = 0.005                                # 停損距離不到 0.5% 的訊號不發（多半是貼著漲跌停）
 SHORT_STOP_MAX = float(os.environ.get("DT_SHORT_STOP_MAX", "0.07"))  # 空單停損最高設在昨收 +7%
 
@@ -103,7 +116,97 @@ TOP_N = int(os.environ.get("DT_TOP_N", "100"))   # 每天成交值前 N 大納�
 
 
 # ---------------------------------------------------------------- 資料
+DATA5 = S.ROOT / "data5m"                       # 自己累積的 5 分 K（每天一個檔，Yahoo 只給最近 60 天）
+MAX_DAYS = int(os.environ.get("DT_MAX_DAYS", "250"))  # 回測最多用多少天（太多會跑很久）
+INDEX_SYMS = ("^TWII", "NQ=F", "^N225", "^KS11")
+
+
+def load_stored(syms: list[str] | tuple) -> dict[str, pd.DataFrame]:
+    """讀 data5m/ 裡累積的 5 分 K（台北時間、不含時區）。"""
+    files = sorted(DATA5.glob("*.csv.gz"))[-MAX_DAYS:] if DATA5.exists() else []
+    if not files:
+        return {}
+    want = set(syms)
+    parts = []
+    for f in files:
+        try:
+            df = pd.read_csv(f, dtype={"sym": str})
+            parts.append(df[df["sym"].isin(want)])
+        except Exception as e:  # noqa: BLE001
+            print("讀取失敗", f.name, e)
+    if not parts:
+        return {}
+    allp = pd.concat(parts)
+    allp["dt"] = pd.to_datetime(allp["dt"])
+    out = {}
+    for sym, g in allp.groupby("sym"):
+        out[sym] = g.set_index("dt").sort_index()[["open", "high", "low", "close", "volume"]]
+    return out
+
+
+def _merge(stored: dict, fresh: dict) -> dict:
+    out = dict(stored)
+    for c, df in fresh.items():
+        out[c] = df if c not in out else df.combine_first(out[c]).sort_index()
+    return out
+
+
+def collect():
+    """收盤後把 Yahoo 最近 60 天的 5 分 K 存進 data5m/（每天一檔，已有的日期會合併），讓回測資料越存越多。"""
+    import yfinance as yf
+    sectors = S.load_sectors()
+    codes = sorted({c for cs in sectors.values() for c in cs} | set(top_value_codes(TOP_N * 2)))
+    data = _yahoo_intraday(codes)
+    for sym in INDEX_SYMS:
+        try:
+            raw = yf.download(sym, period="60d", interval="5m", progress=False, auto_adjust=False)
+            if raw is None or raw.empty:
+                continue
+            if isinstance(raw.columns, pd.MultiIndex):
+                raw.columns = raw.columns.get_level_values(0)
+            df = raw.rename(columns=str.lower)[["open", "high", "low", "close", "volume"]].dropna(subset=["close"])
+            idx = pd.to_datetime(df.index)
+            idx = idx.tz_convert("Asia/Taipei") if idx.tz is not None else idx.tz_localize("Asia/Taipei")
+            df.index = idx.tz_localize(None)
+            data[sym] = df
+        except Exception as e:  # noqa: BLE001
+            print(sym, "抓取失敗：", e)
+    if not data:
+        print("沒有抓到任何 5 分 K")
+        return
+    rows = []
+    for sym, df in data.items():
+        d = df.reset_index().rename(columns={df.index.name or "index": "dt"})
+        d.columns = ["dt", "open", "high", "low", "close", "volume"]
+        d.insert(0, "sym", sym)
+        rows.append(d)
+    allr = pd.concat(rows)
+    allr["day"] = allr["dt"].dt.date
+    DATA5.mkdir(exist_ok=True)
+    n_new = 0
+    for day, g in allr.groupby("day"):
+        f = DATA5 / f"{day}.csv.gz"
+        g = g.drop(columns="day").copy()
+        g["dt"] = g["dt"].dt.strftime("%Y-%m-%d %H:%M")
+        for k in ("open", "high", "low", "close"):
+            g[k] = g[k].round(3)
+        g["volume"] = g["volume"].fillna(0).astype("int64")
+        if f.exists():
+            old = pd.read_csv(f, dtype={"sym": str})
+            g = pd.concat([old, g]).drop_duplicates(subset=["sym", "dt"], keep="last")
+        else:
+            n_new += 1
+        g.sort_values(["sym", "dt"]).to_csv(f, index=False, compression="gzip")
+    total = len(list(DATA5.glob("*.csv.gz")))
+    print(f"5 分 K 已存：新增 {n_new} 天，共 {total} 天（{len(data)} 檔）")
+
+
 def fetch_intraday(codes: list[str]) -> dict[str, pd.DataFrame]:
+    """5 分 K（台北時間）：自己累積的 data5m/ ＋ Yahoo 最近 60 天。"""
+    return _merge(load_stored(codes), _yahoo_intraday(codes))
+
+
+def _yahoo_intraday(codes: list[str]) -> dict[str, pd.DataFrame]:
     """Yahoo 近 60 天 5 分 K（台北時間）。"""
     import yfinance as yf
     out = {}
@@ -140,7 +243,7 @@ def top_value_codes(n: int) -> list[str]:
 
 def hot_by_day(pool: list[str], n: int) -> tuple[dict, dict]:
     """回測用：每個交易日成交值前 n 大（只在 pool 內排），以及每天收盤價。"""
-    hist = S.fetch_history(pool, "6mo", adjust=False)
+    hist = S.fetch_history(pool, "1y" if MAX_DAYS > 90 else "6mo", adjust=False)
     if not hist:
         return {}, {}
     val = pd.DataFrame({c: df["close"] * df["volume"] for c, df in hist.items()})
@@ -202,7 +305,7 @@ def _fetch_index_one(symbol: str) -> dict:
     import yfinance as yf
     try:
         intra = yf.download(symbol, period="60d", interval="5m", progress=False, auto_adjust=False)
-        daily = yf.download(symbol, period="6mo", interval="1d", progress=False, auto_adjust=False)
+        daily = yf.download(symbol, period="2y", interval="1d", progress=False, auto_adjust=False)
     except Exception as e:  # noqa: BLE001
         print(symbol, "抓取失敗：", e)
         return {}
@@ -212,6 +315,9 @@ def _fetch_index_one(symbol: str) -> dict:
     idx = pd.to_datetime(ic.index)
     idx = idx.tz_convert("Asia/Taipei") if idx.tz is not None else idx.tz_localize("Asia/Taipei")
     ic.index = idx.tz_localize(None)
+    st = load_stored([symbol]).get(symbol)
+    if st is not None and not st.empty:  # 合併自己累積的資料
+        ic = ic.combine_first(st["close"]).sort_index()
     dc.index = pd.to_datetime(dc.index).tz_localize(None).normalize()
     dd = sorted(x.date() for x in dc.index)
     dmap = {x.date(): float(v) for x, v in dc.items()}
@@ -560,7 +666,7 @@ def optimize():
     sector_codes = {c for cs in sectors.values() for c in cs}
     pool = top_value_codes(TOP_N * 2)
     hot, hot_closes = hot_by_day(pool, TOP_N) if pool else ({}, {})
-    recent = sorted(hot)[-70:]
+    recent = sorted(hot)[-(MAX_DAYS + 10):]
     codes = sorted(sector_codes | {c for d in recent for c in hot[d]})
     print(f"股票池：族群 {len(sector_codes)} 檔 ＋ 成交值前 {TOP_N} 大（近期出現過 {len(codes) - len(sector_codes)} 檔）")
     data = fetch_intraday(codes)
@@ -860,6 +966,7 @@ class Live:
             return
         self.done.add((strat, c))
         self.pos[(strat, c)] = {"side": side, "entry": price, "stop": stop, "target": target, "peak": price,
+                                "t_in": datetime.now(TPE).strftime("%H:%M"),
                                 "name": name, "trail": strat in ("LEAD", "MOMO") and self.enabled[strat]["exit"] != "vwap"}
         arrow = "🟥 做多" if side == 1 else "🟩 放空"
         msg = [f"⚡ 當沖訊號｜{NAMES[strat]}", f"{arrow} {name} @ {price:.2f}", f"停損 {stop:.2f}"]
@@ -912,6 +1019,14 @@ class Live:
                 ret = (px / p["entry"] - 1) if side == 1 else (p["entry"] / px - 1)
                 send(f"{'✅' if ret - COST > 0 else '⛔'} 當沖出場｜{why}\n{p['name']} {p['entry']:.2f} → {px:.2f}"
                      f"\n約 {ret:+.2%}（扣成本 {ret - COST:+.2%}）")
+                code, _, nm = p["name"].partition(" ")
+                try:
+                    journal_append({"日期": now.strftime("%Y-%m-%d"), "策略": NAMES.get(key[0], key[0]), "代號": code,
+                                    "名稱": nm, "方向": "多" if side == 1 else "空", "進場時間": p.get("t_in", ""),
+                                    "進場價": round(p["entry"], 2), "出場時間": now.strftime("%H:%M"), "出場價": round(px, 2),
+                                    "報酬": round(ret, 5), "扣成本報酬": round(ret - COST, 5), "原因": why})
+                except Exception as e:  # noqa: BLE001
+                    print("寫入當沖紀錄失敗：", e)
                 del self.pos[key]
 
 
@@ -1010,4 +1125,4 @@ def live():
 
 
 if __name__ == "__main__":
-    {"optimize": optimize, "live": live}[sys.argv[1] if len(sys.argv) > 1 else "optimize"]()
+    {"optimize": optimize, "live": live, "collect": collect}[sys.argv[1] if len(sys.argv) > 1 else "optimize"]()
