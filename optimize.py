@@ -31,6 +31,7 @@ LONG_GRID = {
     "LONG_EXIT_MA": ["ma10", "ma20"],
     "VALUE_RATIO": [1.0, 1.3],
     "SPLIT_NEAR_HIGH": [1.0, 0.97],
+    "MA_ALIGN": [False, True],          # 都要站上 5、10 日線；True 再加 5 日線 > 10 日線
 }
 SHORT_GRID = {
     "MODES": [["空頭"]],
@@ -39,6 +40,7 @@ SHORT_GRID = {
     "SHORT_EXIT_MA": ["ma10", "ma20"],
     "VALUE_RATIO_SHORT": [1.0, 1.3],
     "BREADTH_DOWN": [0.3, 0.5],
+    "MA_ALIGN": [False, True],          # 都要跌破 5、10 日線；True 再加 5 日線 < 10 日線
 }
 
 
@@ -78,12 +80,14 @@ def label(v):
     if "空頭" in v["MODES"]:
         return "｜".join(bits + ["只空最弱" if v["SHORT_WEAKEST_ONLY"] else "空最弱兩檔", stop_txt(v["SHORT_STOP"]),
                                  f"站回{v['SHORT_EXIT_MA'][2:]}日線補", f"{1 - v['BREADTH_DOWN']:.0%}跌破月線",
-                                 f"量能{v['VALUE_RATIO_SHORT']}x"])
+                                 f"量能{v['VALUE_RATIO_SHORT']}x",
+                                 "破5、10日線＋空頭排列" if v.get("MA_ALIGN") else "破5、10日線"])
     if "多頭" in v["MODES"]:
         bits += ["只買龍頭" if v["LEADER_ONLY"] else "龍頭+次強", stop_txt(v["LONG_STOP"]), f"破{v['LONG_EXIT_MA'][2:]}日線出"]
     if "配對" in v["MODES"]:
         bits.append("離新高3%內" if v["SPLIT_NEAR_HIGH"] < 1 else "龍頭創新高")
     bits.append(f"量能{v['VALUE_RATIO']}x")
+    bits.append("站上5、10日線＋多頭排列" if v.get("MA_ALIGN") else "站上5、10日線")
     return "｜".join(bits)
 
 

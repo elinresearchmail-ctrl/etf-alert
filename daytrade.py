@@ -10,6 +10,7 @@
   MOMO  強勢股順勢做多：前一天成交值前 100 大的股票，大盤夠強、個股漲幅夠、帶量創當日新高且在 VWAP 之上就追；
         跌破 VWAP（或從高點回落 1.5%）出場
 大盤開關：每套策略都可選「看加權指數」——做多要指數強、放空要指數弱，跟其他參數一起回測
+K 線確認：可選「實體 K 棒」或「K 線型態（吞噬、錘子、流星）」——做多要多方 K 線、放空要空方 K 線
 國際盤開關：可選「看美股費半（前一晚）」或「費半＋即時國際盤（那斯達克期貨、日經、韓綜合，盤中每分鐘更新）」
 ——做多要同方向偏多、放空要偏空
 漲停（含碰過漲停）不放空、貼近漲停不追
@@ -70,12 +71,12 @@ def short_cap(prev: float) -> float:
 
 GRIDS = {
     "ORB": {"range_min": [15, 30], "vol_mult": [1.0, 1.5], "target_r": [1.5, 2.0, 3.0],
-            "stop": ["mid", "edge"], "side": ["long", "both"], "min_width": [0.005, 0.01], "mkt": [None, 0.0], "ext": [None, "us", "us+asia"]},
-    "LEAD": {"start": ["09:30", "10:00"], "exit": ["vwap", "trail1.5"], "need_hot": [True, False], "mkt": [None, 0.0], "ext": [None, "us", "us+asia"]},
+            "stop": ["mid", "edge"], "side": ["long", "both"], "min_width": [0.005, 0.01], "mkt": [None, 0.0, "swing"], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
+    "LEAD": {"start": ["09:30", "10:00"], "exit": ["vwap", "trail1.5"], "need_hot": [True, False], "mkt": [None, 0.0, "swing"], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
     "FADE": {"gap": [0.02, 0.03, 0.05], "trigger": ["gap", "rise"], "only_weak": [True, False],
-             "start": ["09:05", "09:15"], "target": ["prevclose", "r2"], "mkt": [None, 0.005, 0.0], "ext": [None, "us", "us+asia"]},
-    "MOMO": {"start": ["09:15", "09:45"], "up": [0.02, 0.04], "mkt": [0.0, 0.005], "vol_mult": [1.0, 1.5],
-             "exit": ["vwap", "trail1.5"], "ext": [None, "us", "us+asia"]},
+             "start": ["09:05", "09:15"], "target": ["prevclose", "r2"], "mkt": [None, 0.005, 0.0, "swing"], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
+    "MOMO": {"start": ["09:15", "09:45"], "up": [0.02, 0.04], "mkt": [0.0, 0.005, "swing"], "vol_mult": [1.0, 1.5],
+             "exit": ["vwap", "trail1.5"], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
 }
 NAMES = {"ORB": "開盤區間突破", "LEAD": "強勢龍頭追價", "FADE": "紅盤衝高回落放空", "MOMO": "強勢股順勢做多"}
 TOP_N = int(os.environ.get("DT_TOP_N", "100"))   # 每天成交值前 N 大納入股票池
@@ -243,13 +244,65 @@ def prepare(data: dict[str, pd.DataFrame]) -> dict:
     return out
 
 
-def mkt_ok(mret, side: int, thr) -> bool:
-    """大盤開關：thr=None 不看大盤；做多要指數漲幅 ≥ thr，放空要指數漲幅 ≤ thr（MOMO/LEAD/ORB 放空用 -thr）。"""
+JUMP_15M = float(os.environ.get("DT_JUMP_15M", "0.005"))   # 急殺／急拉：15 分鐘內指數變動 ≥ 0.5%
+JUMP_HL = float(os.environ.get("DT_JUMP_HL", "0.01"))       # 或從當日高點回落／低點反彈 ≥ 1%
+
+
+def index_states(series: dict) -> dict:
+    """{(時,分): 漲跌幅} → {(時,分): (漲跌幅, 近 15 分鐘變動, 距當日高點, 距當日低點)}，都以昨收為基準。"""
+    out, hi, lo = {}, -9.0, 9.0
+    keys = sorted(series)
+    for i, k in enumerate(keys):
+        r = series[k]
+        hi, lo = max(hi, r), min(lo, r)
+        back = [x for x in keys[:i + 1] if (k[0] * 60 + k[1]) - (x[0] * 60 + x[1]) >= 15]
+        chg = r - series[back[-1]] if back else r - series[keys[0]]
+        out[k] = (r, chg, r - hi, r - lo)
+    return out
+
+
+def kbar_ok(mode, side: int, o, h, l, c, po, pc) -> bool:
+    """K 線確認（訊號那根 5 分 K；po/pc＝前一根開收）。
+    None：不看；"body"：實體 K 棒——做多要紅 K 且收在高檔（收盤在整根上 40% 內），放空要黑 K 且收在低檔；
+    "pattern"：型態——做多要吞噬紅 K 或長下影線（錘子），放空要吞噬黑 K 或長上影線（流星）。"""
+    if mode is None:
+        return True
+    rng = h - l
+    if rng <= 0:
+        return False
+    body = abs(c - o)
+    if mode == "body":
+        return (c > o and (c - l) / rng >= 0.6) if side == 1 else (c < o and (h - c) / rng >= 0.6)
+    if side == 1:
+        engulf = c > o and pc is not None and pc < po and c >= po and o <= pc
+        hammer = (min(o, c) - l) >= 2 * max(body, rng * 0.05) and (c - l) / rng >= 0.5
+        return engulf or hammer
+    engulf = c < o and pc is not None and pc > po and c <= po and o >= pc
+    star = (h - max(o, c)) >= 2 * max(body, rng * 0.05) and (h - c) / rng >= 0.5
+    return engulf or star
+
+
+K_LABEL = {None: "", "body": "｜K棒確認（多紅K收高、空黑K收低）", "pattern": "｜K線型態（吞噬／錘子／流星）"}
+
+
+def neg(thr):
+    return -thr if isinstance(thr, (int, float)) else thr
+
+
+def mkt_ok(st, side: int, thr) -> bool:
+    """大盤開關。st＝(漲跌幅, 15 分變動, 距高, 距低)。
+    thr=None 不看大盤；數字：做多要漲幅 ≥ thr、放空要漲幅 ≤ thr；
+    "swing"：做多要指數翻紅或急拉，放空要指數翻黑或急殺（15 分鐘跌 ≥0.5% 或從高點回落 ≥1%）。"""
     if thr is None:
         return True
-    if mret is None:
+    if st is None:
         return False
-    return mret >= thr if side == 1 else mret <= thr
+    r, chg, off_hi, off_lo = st if isinstance(st, tuple) else (st, 0.0, 0.0, 0.0)
+    if thr == "swing":
+        if side == 1:
+            return r >= 0 or chg >= JUMP_15M or off_lo >= JUMP_HL
+        return r <= 0 or chg <= -JUMP_15M or off_hi <= -JUMP_HL
+    return r >= thr if side == 1 else r <= thr
 
 
 def at_time(series: dict | None, hm):
@@ -282,7 +335,9 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
     up_px, dn_px = limit_prices(prev_close)
     mret = (lambda k: mkt.get(t[k])) if mkt else (lambda k: None)
     ext = prm.get("ext")
-    xok = lambda k, side: ext_ok(ext, side, us, at_time(asia, t[k]) if ext == "us+asia" else None)  # noqa: E731
+    kb = prm.get("kbar")
+    xok = lambda k, side: (ext_ok(ext, side, us, at_time(asia, t[k]) if ext == "us+asia" else None)  # noqa: E731
+                           and kbar_ok(kb, side, o[k], h[k], l[k], c[k], o[k - 1] if k else None, c[k - 1] if k else None))
 
     def run_trade(k, side, stop, target, trail=None, vwap_exit=False):
         if k >= exit_i:
@@ -333,7 +388,7 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
                     return None
                 return run_trade(k + 1, 1, stop, o[k + 1] + prm["target_r"] * risk)
             if prm["side"] == "both" and c[k] < rl and vol_ok and o[min(k + 1, len(o) - 1)] >= prev_close \
-                    and mkt_ok(mret(k), -1, None if prm.get("mkt") is None else -prm["mkt"]) and xok(k, -1):
+                    and mkt_ok(mret(k), -1, neg(prm.get("mkt"))) and xok(k, -1):
                 stop = mid if prm["stop"] == "mid" else rh
                 risk = stop - o[k + 1] if k + 1 < len(o) else 0
                 if risk <= 0:
@@ -434,6 +489,8 @@ def mkt_label(prm, side=1):
     m = prm.get("mkt")
     if m is None:
         return "不看大盤"
+    if m == "swing":
+        return "大盤翻紅或急拉才做" if side == 1 else "大盤翻黑或急殺才空"
     if side == 1:
         return f"大盤≥{m:+.1%}才做"
     return "大盤翻黑才空" if m == 0 else f"大盤≤{m:+.1%}才空"
@@ -443,20 +500,21 @@ EXT_LABEL = {None: "", "us": "｜看費半", "us+asia": "｜看費半＋即時�
 
 
 def label(strategy, prm):
-    return _label2(strategy, prm) + EXT_LABEL[prm.get("ext")]
+    return _label2(strategy, prm) + EXT_LABEL[prm.get("ext")] + K_LABEL[prm.get("kbar")]
 
 
 def _label2(strategy, prm):
     if strategy == "MOMO":
         return _label(strategy, prm)
     if strategy == "ORB" and prm.get("side") == "both" and prm.get("mkt") is not None:
-        return _label(strategy, prm) + "｜順大盤（多要紅、空要黑）"
+        return _label(strategy, prm) + ("｜順大盤（多要紅或急拉、空要黑或急殺）" if prm["mkt"] == "swing"
+                                        else "｜順大盤（多要紅、空要黑）")
     return _label(strategy, prm) + f"｜{mkt_label(prm, -1 if strategy == 'FADE' else 1)}"
 
 
 def _label(strategy, prm):
     if strategy == "MOMO":
-        return (f"{prm['start']}後｜漲≥{prm['up']:.0%}｜大盤≥{prm['mkt']:+.1%}｜量{prm['vol_mult']}x"
+        return (f"{prm['start']}後｜漲≥{prm['up']:.0%}｜{mkt_label(prm, 1)}｜量{prm['vol_mult']}x"
                 f"｜{'破VWAP出' if prm['exit'] == 'vwap' else '回落1.5%出'}")
     if strategy == "ORB":
         return (f"區間{prm['range_min']}分｜量{prm['vol_mult']}x｜停利{prm['target_r']}R｜停損{'中線' if prm['stop'] == 'mid' else '另一端'}"
@@ -481,7 +539,7 @@ def optimize():
         S.send_telegram("⚡ 當沖策略篩選失敗：抓不到 5 分 K 資料", only_owner=True)
         return
     prepared = prepare(data)
-    index = fetch_index()
+    index = {d: index_states(x) for d, x in fetch_index().items()}
     us = fetch_us("^SOX")
     asia = fetch_index(tuple(GLOBAL_LIVE))
     ctx, closes = daily_context(sectors)
@@ -620,7 +678,9 @@ class Live:
         self.pos: dict[tuple, dict] = {}  # (策略, 代號) → 部位
         self.done: set = set()           # 今天已經做過的 (策略, 代號)
         self.hot: set = set()            # 前一天成交值前 N 大
-        self.mret = None                 # 加權指數即時漲跌幅
+        self.mret = None                 # 加權指數狀態 (漲跌幅, 15 分變動, 距高, 距低)
+        self.ix_hist: list = []          # [(分鐘數, 漲跌幅)]
+        self._cur = None                 # 正在判斷的那一檔（K 線確認用）
         self.us = None                   # 前一晚費半漲跌
         self.asia = None                 # 日經＋韓綜合即時漲跌
 
@@ -638,14 +698,24 @@ class Live:
             slot = now.replace(minute=now.minute - now.minute % 5, second=0, microsecond=0)
             if s["bar_start"] != slot:  # 新的 5 分鐘：結算上一根
                 if s["bar_start"] is not None:
-                    s["bars"].append({"t": s["bar_start"], "close": s["prev_price"], "vol": x["vol"] - s["bar_vol0"]})
+                    s["bars"].append({"t": s["bar_start"], "open": s["bo"], "high": s["bh"], "low": s["bl"],
+                                      "close": s["prev_price"], "vol": x["vol"] - s["bar_vol0"]})
                 s["bar_start"], s["bar_vol0"] = slot, x["vol"]
+                s["bo"] = s["bh"] = s["bl"] = x["price"]
                 s["new_bar"] = True
+            s["bh"], s["bl"] = max(s["bh"], x["price"]), min(s["bl"], x["price"])
             s["prev_price"] = x["price"]
 
     def xok(self, strat, side):
         ext = self.enabled[strat].get("ext")
-        return ext_ok(ext, side, self.us, self.asia)
+        if not ext_ok(ext, side, self.us, self.asia):
+            return False
+        bars = self._cur["bars"] if self._cur else []
+        if not bars:
+            return self.enabled[strat].get("kbar") is None
+        b, pb = bars[-1], (bars[-2] if len(bars) > 1 else None)
+        return kbar_ok(self.enabled[strat].get("kbar"), side, b["open"], b["high"], b["low"], b["close"],
+                       pb["open"] if pb else None, pb["close"] if pb else None)
 
     def check(self, now: datetime, send):
         hm = (now.hour, now.minute)
@@ -653,6 +723,7 @@ class Live:
             if not s.get("new_bar") or not s["bars"] or not s.get("open"):
                 continue
             s["new_bar"] = False
+            self._cur = s
             bar = s["bars"][-1]
             name = f"{c} {s['name']}"
             # ---- ORB
@@ -672,7 +743,7 @@ class Live:
                             if risk > 0:
                                 self.open("ORB", c, 1, s["price"], stop, s["price"] + prm["target_r"] * risk, send, name)
                         elif prm["side"] == "both" and bar["close"] < rl and vol_ok and s["price"] >= s["prev"] \
-                                and mkt_ok(self.mret, -1, None if prm.get("mkt") is None else -prm["mkt"]) \
+                                and mkt_ok(self.mret, -1, neg(prm.get("mkt"))) \
                                 and self.xok("ORB", -1):
                             stop = mid if prm["stop"] == "mid" else rh
                             risk = stop - s["price"]
@@ -711,7 +782,7 @@ class Live:
                     stop = s["vwap"] * 0.99 if prm["exit"] == "vwap" else s["price"] * 0.97
                     self.open("MOMO", c, 1, s["price"], stop, None, send, name,
                               note=("跌破 VWAP 出場" if prm["exit"] == "vwap" else "從高點回落 1.5% 出場")
-                              + (f"｜大盤 {self.mret:+.2%}" if self.mret is not None else ""))
+                              + (f"｜大盤 {self.mret[0]:+.2%}" if self.mret is not None else ""))
 
     def open(self, strat, c, side, price, stop, target, send, name, note=""):
         s = self.st[c]
@@ -848,7 +919,13 @@ def live():
             q = mis_quotes(codes + ["t00"])
             ix = q.pop("t00", None)  # 加權指數
             if ix and ix.get("price") and ix.get("prev"):
-                bot.mret = ix["price"] / ix["prev"] - 1
+                r = ix["price"] / ix["prev"] - 1
+                mins = now.hour * 60 + now.minute
+                bot.ix_hist.append((mins, r))
+                back = [x for m, x in bot.ix_hist if mins - m >= 15]
+                rs = [x for _, x in bot.ix_hist]
+                chg = r - (back[-1] if back else rs[0])
+                bot.mret = (r, chg, r - max(rs), r - min(rs))
             if q and next(iter(q.values())).get("date") not in (None, today.strftime("%Y%m%d")):
                 print("即時報價不是今天的（休市？），結束")
                 return

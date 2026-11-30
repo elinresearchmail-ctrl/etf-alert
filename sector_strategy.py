@@ -45,6 +45,8 @@ PARAMS = {
     "LEADER_ONLY": False,     # 起漲期只買龍頭（False = 龍頭＋次強）
     "LONG_EXIT_MA": "ma10",   # 做多跌破哪條均線出場（ma10 / ma20）
     "SPLIT_NEAR_HIGH": 1.0,   # 分化期：龍頭收盤 ≥ 20 日高點 × 這個值（0.97 = 離新高 3% 內）
+    "MA_TREND": True,         # 強勢股才做多：收盤站上 5 日線和 10 日線；放空反之（跌破 5 日和 10 日線）
+    "MA_ALIGN": False,        # 另外要求均線排列：做多 5 日線 > 10 日線、放空 5 日線 < 10 日線
     # ---- 做空 ----
     "BREADTH_DOWN": 0.3,      # 起跌期：站上 20 日線的比例 ≤ 這個（＝7 成以上跌破月線）
     "VALUE_RATIO_SHORT": 1.3, # 做空也要量能放大（有人在倒貨）
@@ -282,6 +284,18 @@ def ratio_series(p, s: str, w: str) -> pd.Series:
     return p["close"][s] / p["close"][w]
 
 
+def ma_ok(p, c: str, i: int, side: int) -> bool:
+    """均線條件：做多要站上 5 日、10 日線（可再要求 5 日 > 10 日），放空反之。"""
+    if not PARAMS.get("MA_TREND", True):
+        return True
+    cl, m5, m10 = p["close"].iloc[i].get(c), p["ma5"].iloc[i].get(c), p["ma10"].iloc[i].get(c)
+    if any(x is None or pd.isna(x) for x in (cl, m5, m10)):
+        return False
+    if side == 1:
+        return cl > m5 and cl > m10 and (not PARAMS.get("MA_ALIGN") or m5 > m10)
+    return cl < m5 and cl < m10 and (not PARAMS.get("MA_ALIGN") or m5 < m10)
+
+
 def entry_signals(p, sectors, i: int, busy: set[str] | None = None, cache: dict | None = None,
                   table: list | None = None) -> list[dict]:
     """第 i 天收盤後產生的進場訊號（隔天開盤執行）。"""
@@ -296,7 +310,7 @@ def entry_signals(p, sectors, i: int, busy: set[str] | None = None, cache: dict 
             legs = []
             for c in sec["rank"][:1 if PARAMS["LEADER_ONLY"] else 2]:
                 prev_touch = i > 0 and p["low"].iloc[i - 1][c] <= p["ma5"].iloc[i - 1][c]
-                if prev_touch and p["close"].iloc[i][c] >= p["ma5"].iloc[i][c] > 0:
+                if prev_touch and p["close"].iloc[i][c] >= p["ma5"].iloc[i][c] > 0 and ma_ok(p, c, i, 1):
                     legs.append(c)
             if legs:
                 out.append({"sector": sec["sector"], "mode": "多頭", "long": legs, "short": None, "info": sec})
@@ -305,6 +319,8 @@ def entry_signals(p, sectors, i: int, busy: set[str] | None = None, cache: dict 
             if not pr:
                 continue
             s, w, corr = pr
+            if not (ma_ok(p, s, i, 1) and ma_ok(p, w, i, -1)):
+                continue
             ratio = ratio_series(p, s, w)
             if i >= 21 and ratio.iloc[i] > ratio.iloc[i - 20:i].max():
                 out.append({"sector": sec["sector"], "mode": "配對", "long": [s], "short": w, "corr": corr, "info": sec})
@@ -317,7 +333,7 @@ def entry_signals(p, sectors, i: int, busy: set[str] | None = None, cache: dict 
             for c in list(reversed(sec["rank"]))[:1 if PARAMS["SHORT_WEAKEST_ONLY"] else 2]:
                 bounced = i > 0 and p["high"].iloc[i - 1][c] >= p["ma5"].iloc[i - 1][c]
                 cl = p["close"].iloc[i][c]
-                if bounced and cl <= p["ma5"].iloc[i][c] and cl < p["ma20"].iloc[i][c]:
+                if bounced and cl <= p["ma5"].iloc[i][c] and cl < p["ma20"].iloc[i][c] and ma_ok(p, c, i, -1):
                     legs.append(c)
             if legs:
                 out.append({"sector": sec["sector"], "mode": "空頭", "long": [], "short": legs, "info": sec})
