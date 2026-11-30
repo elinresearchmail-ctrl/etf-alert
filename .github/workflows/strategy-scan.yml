@@ -6,6 +6,12 @@ on:
     - cron: "23 7 * * 1-5"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
+concurrency:
+  group: journal-scan
+
 jobs:
   scan:
     runs-on: ubuntu-latest
@@ -21,3 +27,18 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.ARB_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.ARB_CHAT_ID }}
         run: python scan.py
+      - name: 儲存實測紀錄
+        if: always()
+        run: |
+          [ -d journal ] || exit 0
+          mkdir -p /tmp/j && cp journal/swing_book.json journal/swing.csv /tmp/j/ 2>/dev/null || true
+          git config user.name "etf-alert-bot"
+          git config user.email "etf-alert-bot@users.noreply.github.com"
+          git fetch -q origin main
+          git reset -q --hard origin/main
+          mkdir -p journal && cp /tmp/j/* journal/ 2>/dev/null || true
+          git add journal
+          if ! git diff --cached --quiet; then
+            git commit -q -m "update swing journal"
+            git push -q origin HEAD:main
+          fi

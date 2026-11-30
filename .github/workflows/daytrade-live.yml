@@ -2,11 +2,17 @@ name: 當沖盤中訊號
 
 on:
   schedule:
-    # 台北時間平日 08:32、08:47 啟動；09:13～12:13 每小時再檢查一次（排程漏跑會自動補上）
+    # GitHub 排程常延遲 30–80 分鐘，所以 07:41 起多排幾次；第一個開始的會一路盯到 13:15，其他的排隊後自動結束
+    - cron: "41 23 * * 0-4"
+    - cron: "3 0 * * 1-5"
+    - cron: "19 0 * * 1-5"
     - cron: "32 0 * * 1-5"
     - cron: "47 0 * * 1-5"
     - cron: "13 1-4 * * 1-5"
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 concurrency:
   group: daytrade-live
@@ -15,7 +21,7 @@ concurrency:
 jobs:
   live:
     runs-on: ubuntu-latest
-    timeout-minutes: 330
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -36,7 +42,7 @@ jobs:
         run: |
           HM=$(TZ=Asia/Taipei date +%H%M)
           DOW=$(TZ=Asia/Taipei date +%u)
-          if [ "$DOW" -gt 5 ] || [ "$((10#$HM))" -lt 800 ] || [ "$((10#$HM))" -ge 1315 ]; then
+          if [ "$DOW" -gt 5 ] || [ "$((10#$HM))" -lt 730 ] || [ "$((10#$HM))" -ge 1315 ]; then
             echo "不在盤中時段，結束"; exit 0
           fi
           python daytrade.py live
@@ -45,3 +51,20 @@ jobs:
         with:
           path: daytrade_state.json
           key: dt-state-${{ steps.day.outputs.d }}-${{ github.run_id }}
+      - name: 儲存當沖實測紀錄
+        if: always()
+        run: |
+          [ -f journal/daytrade.csv ] || exit 0
+          cp journal/daytrade.csv /tmp/dt.csv
+          git config user.name "etf-alert-bot"
+          git config user.email "etf-alert-bot@users.noreply.github.com"
+          for n in 1 2 3; do
+            git fetch -q origin main
+            git reset -q --hard origin/main
+            mkdir -p journal && cp /tmp/dt.csv journal/daytrade.csv
+            git add journal/daytrade.csv
+            git diff --cached --quiet && break
+            git commit -q -m "update daytrade journal"
+            git push -q origin HEAD:main && break
+            sleep 5
+          done
