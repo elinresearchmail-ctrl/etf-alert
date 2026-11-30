@@ -388,6 +388,9 @@ JUMP_15M = float(os.environ.get("DT_JUMP_15M", "0.005"))   # 急殺／急拉：1
 JUMP_HL = float(os.environ.get("DT_JUMP_HL", "0.01"))       # 或從當日高點回落／低點反彈 ≥ 1%
 
 
+OR_END = (9, 15)  # 指數開盤區間：09:00–09:15
+
+
 def index_states(series: dict) -> dict:
     """{(時,分): 漲跌幅} → {(時,分): (漲跌幅, 近 15 分鐘變動, 距當日高點, 距當日低點)}，都以昨收為基準。"""
     out, hi, lo = {}, -9.0, 9.0
@@ -398,7 +401,9 @@ def index_states(series: dict) -> dict:
         win = [series[x] for x in keys[:i + 1] if (k[0] * 60 + k[1]) - (x[0] * 60 + x[1]) <= 15]
         dn, up = r - max(win), r - min(win)  # 近 15 分鐘從高點跌了多少／從低點漲了多少
         chg = dn if abs(dn) >= abs(up) else up
-        out[k] = (r, chg, r - hi, r - lo)
+        orl = [series[x] for x in keys[:i + 1] if x < OR_END]
+        broke = k >= OR_END and bool(orl) and r < min(orl)   # 跌破開盤 15 分鐘的最低點
+        out[k] = (r, chg, r - hi, r - lo, broke)
     return out
 
 
@@ -433,7 +438,7 @@ def short_ok(st) -> bool:
     """固定規則：加權指數紅盤而且還在當日高點附近（一直創高）就不放空；急殺、翻黑、離高點有距離才可以空。"""
     if not st:
         return True
-    r, chg, off_hi, off_lo = st if isinstance(st, tuple) else (st, 0.0, -1.0, 0.0)
+    r, chg, off_hi, off_lo = st[:4] if isinstance(st, tuple) else (st, 0.0, -1.0, 0.0)
     return not (r > 0 and off_hi > -NEAR_HIGH)
 
 
@@ -449,17 +454,18 @@ def mkt_ok(st, side: int, thr) -> bool:
         return True
     if st is None:
         return False
-    r, chg, off_hi, off_lo = st if isinstance(st, tuple) else (st, 0.0, 0.0, 0.0)
+    r, chg, off_hi, off_lo = st[:4] if isinstance(st, tuple) else (st, 0.0, 0.0, 0.0)
+    broke = st[4] if isinstance(st, tuple) and len(st) > 4 else True  # 跌破指數開盤區低點
     if thr == "crash":  # 大盤還在紅盤，但急殺（15 分鐘跌 ≥0.5% 或從高點回落 ≥1%）
-        if side == -1:
-            return r > 0 and (chg <= -JUMP_15M or off_hi <= -JUMP_HL)
+        if side == -1:  # 急殺還要跌破指數開盤 15 分鐘的最低點，開盤後的震盪不算
+            return r > 0 and (chg <= -JUMP_15M or off_hi <= -JUMP_HL) and broke
         return r < 0 and (chg >= JUMP_15M or off_lo >= JUMP_HL)
     if thr == "high":  # 大盤紅盤而且還在當日高點附近（一直創高）：只做多
         return side == 1 and r > 0 and off_hi > -NEAR_HIGH
     if thr == "swing":
         if side == 1:
             return r >= 0 or chg >= JUMP_15M or off_lo >= JUMP_HL
-        return r <= 0 or chg <= -JUMP_15M or off_hi <= -JUMP_HL
+        return r <= 0 or ((chg <= -JUMP_15M or off_hi <= -JUMP_HL) and broke)
     return r >= thr if side == 1 else r <= thr
 
 
@@ -1267,7 +1273,9 @@ def live():
                 rs = [x for _, x in bot.ix_hist]
                 dn, upm = r - max(win), r - min(win)  # 近 15 分鐘從高點跌了多少／從低點漲了多少
                 chg = dn if abs(dn) >= abs(upm) else upm
-                bot.mret = (r, chg, r - max(rs), r - min(rs))
+                orl = [x for m, x in bot.ix_hist if m < OR_END[0] * 60 + OR_END[1]]
+                broke = mins >= OR_END[0] * 60 + OR_END[1] and bool(orl) and r < min(orl)
+                bot.mret = (r, chg, r - max(rs), r - min(rs), broke)
             if q and next(iter(q.values())).get("date") not in (None, today.strftime("%Y%m%d")):
                 print("即時報價不是今天的（休市？），結束")
                 S.send_telegram("⚡ 今天盤中沒有即時報價（臨時休市／颱風假？），當沖停止盯盤", only_owner=True)
