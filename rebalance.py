@@ -72,7 +72,7 @@ def trading_days_between(a: date, b: date) -> int:
     n, d = 0, a
     while d < b:
         d += timedelta(days=1)
-        if d.weekday() < 5:
+        if S.is_trading_day(d):
             n += 1
     return n
 
@@ -97,13 +97,28 @@ def market_caps() -> tuple[dict, dict]:
     return caps, names
 
 
-def tw50_members() -> tuple[set, str]:
-    """目前台灣 50 成分股：優先抓 006208（富邦台50）持股，其次 0050；也可放 tw50.txt 手動指定。"""
-    f = S.ROOT / "tw50.txt"
-    if f.exists():
-        codes = set(re.findall(r"\b[1-9]\d{3}\b", f.read_text(encoding="utf-8")))
-        if len(codes) >= 45:
-            return codes, "tw50.txt"
+def moneydj_members(names: dict) -> set:
+    """MoneyDJ 0050 全部持股（只有名稱）→ 用證交所公司簡稱對回代號。"""
+    html = S._get_text("https://www.moneydj.com/ETF/X/Basic/Basic0007a.xdjhtm?etfid=0050.TW")
+    m = re.search(r"(\d{4}/\d{1,2}/\d{1,2})", html)
+    moneydj_members.date = m.group(1) if m else ""
+    found = set()
+    for c, n in names.items():
+        if n and re.search(r">\s*" + re.escape(n) + r"\s*<", html):
+            found.add(c)
+    return found
+
+
+def tw50_members(names: dict | None = None) -> tuple[set, str]:
+    """目前台灣 50 成分股：先自動抓（MoneyDJ 0050 持股 → zdsetf 006208／0050），都失敗才用 repo 裡的 tw50.txt。"""
+    if names:
+        try:
+            codes = moneydj_members(names)
+            if 45 <= len(codes) <= 55:
+                return codes, f"MoneyDJ 0050 持股 {getattr(moneydj_members, 'date', '')}".strip()
+            print("MoneyDJ 對到", len(codes), "檔，不採用")
+        except Exception as e:  # noqa: BLE001
+            print("MoneyDJ 抓取失敗：", e)
     import urllib.request
     for etf in ("006208", "0050"):
         try:
@@ -118,13 +133,18 @@ def tw50_members() -> tuple[set, str]:
                 return codes, etf
         except Exception as e:  # noqa: BLE001
             print(etf, "持股抓取失敗：", e)
+    f = S.ROOT / "tw50.txt"
+    if f.exists():
+        codes = set(re.findall(r"^\s*([1-9]\d{3})\b", f.read_text(encoding="utf-8"), re.M))
+        if len(codes) >= 45:
+            return codes, "tw50.txt（手動清單）"
     return set(), ""
 
 
 # ---------------------------------------------------------------- 主程式
 def analyze():
     caps, names = market_caps()
-    members, src = tw50_members()
+    members, src = tw50_members(names)
     rank = {c: k for k, (c, _) in enumerate(sorted(caps.items(), key=lambda x: -x[1]), 1)}
     nm = lambda c: f"{c} {names.get(c, '')}".strip()  # noqa: E731
     if not members:
@@ -150,6 +170,7 @@ def build_message(a, today: date, reason: str) -> str:
             lines.append("👀 觀察名單（離門檻不遠）：")
             lines += [f"  ↑ {nm(c)}｜第 {rk[c]} 名（差 {rk[c] - ADD_RANK} 名納入）" for c in a["w_add"]]
             lines += [f"  ↓ {nm(c)}｜第 {rk[c]} 名（差 {DEL_RANK - rk[c]} 名剔除）" for c in a["w_del"]]
+        lines.append("ℹ️ 成分股清單若還沒更新到最新一次換股，換股生效後幾天內的預估會暫時不準")
         lines += ["", "💡 常見做法：預估納入的股票，被動基金會在生效日收盤前買進，常提前反映；",
                   "   公布後到生效日前偏多、生效日當天收盤常是賣點。預估剔除反之。"]
     else:
@@ -169,6 +190,9 @@ def build_message(a, today: date, reason: str) -> str:
 def main():
     force = len(sys.argv) > 1 and sys.argv[1] == "report"
     today = datetime.now(TPE).date()
+    if not force and not S.is_trading_day(today):
+        print("今天休市，不檢查")
+        return
     a = analyze()
     key = {"adds": a.get("adds", []), "dels": a.get("dels", [])}
     old = {}

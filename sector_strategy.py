@@ -64,6 +64,36 @@ PARAMS = {
 }
 
 
+_HOLIDAYS: set | None = None
+# 證交所公告的休市日只放「明年」，今年剩下的休市日補在這裡（YYYY-MM-DD）；也可用環境變數 EXTRA_HOLIDAYS 加
+EXTRA_HOLIDAYS = {"2026-12-25"}  # 行憲紀念日
+
+
+def holidays() -> set:
+    """證交所休市日（含只辦結算交割、不交易的日子）。抓不到就只用 EXTRA_HOLIDAYS。"""
+    global _HOLIDAYS
+    if _HOLIDAYS is None:
+        out = set(EXTRA_HOLIDAYS) | {x.strip() for x in os.environ.get("EXTRA_HOLIDAYS", "").split(",") if x.strip()}
+        try:
+            for r in _get_json("https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule"):
+                name = str(r.get("Name", ""))
+                if "開始交易" in name or "最後交易" in name:
+                    continue
+                d = _roc_date(r.get("Date"))
+                if d is not None:
+                    out.add(d.strftime("%Y-%m-%d"))
+        except Exception as e:  # noqa: BLE001
+            print("休市日抓取失敗（只用內建清單）：", e)
+        _HOLIDAYS = out
+    return _HOLIDAYS
+
+
+def is_trading_day(d) -> bool:
+    """平日且不是休市日。d 可以是 date 或 datetime。"""
+    d = d.date() if hasattr(d, "date") and callable(d.date) else d
+    return d.weekday() < 5 and d.strftime("%Y-%m-%d") not in holidays()
+
+
 def load_best_params():
     """策略篩選（optimize.py）選出的最佳參數會存在 best_params.json，每日掃描自動套用。"""
     f = ROOT / "best_params.json"
@@ -215,6 +245,19 @@ def build_panel(hist: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame]:
     return p
 
 
+def tick(p: float) -> float:
+    """台股升降單位。"""
+    return 0.01 if p < 10 else 0.05 if p < 50 else 0.1 if p < 100 else 0.5 if p < 500 else 1 if p < 1000 else 5
+
+
+def to_tick(x: float, up: bool) -> float:
+    """取整到升降單位（up=True 往上、False 往下），下單才不會被退。"""
+    import math
+    t = tick(x)
+    n = round(x / t, 6)
+    return round((math.ceil(n) if up else math.floor(n)) * t, 2)
+
+
 MAX_STOP = 0.045  # 停損上限 4.5%（跌停才 10%，停損不放太寬）
 
 
@@ -332,6 +375,8 @@ def pullback_signals(p, sectors, i: int, busy: set, taken: set) -> list[dict]:
             continue
         touch = (p["low"][c].iloc[i - 3:i] <= p[PARAMS["PULL_TOUCH"]][c].iloc[i - 3:i] * 1.005).any()
         if not touch or cl <= p["close"][c].iloc[i - 1] or not ma_ok(p, c, i, 1, align=False):
+            continue
+        if cl >= hi10 * 0.97:  # 離前高不到 3%，停利空間太小（甚至已經過前高）就不做
             continue
         cand.append((p["ret20"].iloc[i].get(c, 0) or 0, c, name, hi10))
     out, used = [], set()

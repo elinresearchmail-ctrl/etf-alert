@@ -168,16 +168,21 @@ def fetch_us(symbol: str = "^SOX") -> dict:
         return {}
     dc.index = pd.to_datetime(dc.index).tz_localize(None).normalize()
     ret = dc.pct_change().dropna()
+    if ret.empty:
+        return {}
     us_days = [x.date() for x in ret.index]
-    vals = ret.to_numpy()
-
-    class _Lookup(dict):
-        def get(self, d, default=None):  # 美股日期 < 台股日期 的最後一天
-            import bisect
-            i = bisect.bisect_left(us_days, d) - 1
-            return float(vals[i]) if i >= 0 and (d - us_days[i]).days <= 5 else default
+    vals = [float(v) for v in ret.to_numpy()]
+    out, k = {}, -1
+    d = us_days[0] + timedelta(days=1)
+    end = datetime.now(TPE).date() + timedelta(days=1)
+    while d <= end:  # 每個日曆日 → 該日之前最後一個美股交易日的漲跌（台股開盤時已知）
+        while k + 1 < len(us_days) and us_days[k + 1] < d:
+            k += 1
+        if k >= 0 and (d - us_days[k]).days <= 5:
+            out[d] = vals[k]
+        d += timedelta(days=1)
     print(f"{symbol} 日線：{len(us_days)} 天")
-    return _Lookup()
+    return out
 
 
 def fetch_index(symbols=("^TWII",)) -> dict:
@@ -547,6 +552,9 @@ def _label(strategy, prm):
 
 
 def optimize():
+    if os.environ.get("GITHUB_EVENT_NAME") == "schedule" and not S.is_trading_day(datetime.now(TPE)):
+        print("今天休市，資料沒有更新，不重跑")
+        return
     sectors = S.load_sectors()
     S.load_best_params()
     sector_codes = {c for cs in sectors.values() for c in cs}
@@ -589,7 +597,9 @@ def optimize():
             print(f"[{strat}] {label(strat, prm)}  訓練 {fmt(tr)}  驗證 {fmt(te)}", flush=True)
         all_res += rows
         ok = [r for r in rows if r["train"]["n"] >= min_train and r["train"]["exp"] > 0 and r["train"]["win"] >= min_win]
-        ok.sort(key=lambda r: (-round(r["train"]["win"], 2), -r["train"]["exp"]))
+        # 勝率高的優先；成績一樣時，選條件比較少的（越簡單越不容易是湊出來的）
+        simple = lambda prm: sum(prm.get(k) is not None for k in ("mkt", "ext", "kbar"))  # noqa: E731
+        ok.sort(key=lambda r: (-round(r["train"]["win"], 2), -round(r["train"]["exp"], 4), simple(r["prm"])))
         best = next((r for r in ok if r["test"]["n"] >= min_test and r["test"]["exp"] > 0
                      and r["test"]["win"] >= min_win), None)
         lines += ["", f"【{NAMES[strat]}】{len(rows)} 組，訓練期過關 {len(ok)} 組"]
@@ -600,7 +610,15 @@ def optimize():
                 why = ("筆數不足" if r["train"]["n"] < min_train else "扣成本後虧損" if r["train"]["exp"] <= 0
                        else f"勝率低於 {min_win:.0%}")
                 lines += [f"✖ {label(strat, r['prm'])}（{why}）", f"   訓練 {fmt(r['train'])}", f"   驗證 {fmt(r['test'])}"]
-        for r in ok[:3]:
+        shown, seen = [], set()
+        for r in ok:  # 成績完全一樣的組合只列一個
+            sig = (r["train"]["n"], round(r["train"]["exp"], 5), r["test"]["n"], round(r["test"]["exp"], 5))
+            if sig not in seen:
+                seen.add(sig)
+                shown.append(r)
+            if len(shown) >= 3:
+                break
+        for r in shown:
             good = r["test"]["n"] >= min_test and r["test"]["exp"] > 0 and r["test"]["win"] >= min_win
             lines += [f"{'✅' if good else '❌'} {label(strat, r['prm'])}", f"   訓練 {fmt(r['train'])}", f"   驗證 {fmt(r['test'])}"]
         if best:
@@ -674,22 +692,36 @@ def mis_quotes(codes: list[str]) -> dict[str, dict]:
 GLOBAL_LIVE = {"NQ=F": "那指期", "^N225": "日經", "^KS11": "韓綜合"}
 
 
+_GLOBAL_PREV: dict = {}
+
+
 def global_now() -> tuple[float | None, dict]:
-    """即時國際盤：那斯達克期貨＋日經＋韓綜合，各自相對昨收漲跌與平均（Yahoo，可能延遲幾分鐘）。"""
+    """即時國際盤：那斯達克期貨＋日經＋韓綜合，各自相對昨收漲跌與平均（Yahoo，可能延遲幾分鐘）。
+    昨收一天只抓一次；盤中每次只抓一批 5 分 K。"""
     import yfinance as yf
+    syms = list(GLOBAL_LIVE)
     each = {}
-    for sym in GLOBAL_LIVE:
+    try:
+        raw = yf.download(syms, period="5d", interval="5m", progress=False, auto_adjust=False,
+                          group_by="ticker", threads=True)
+    except Exception as e:  # noqa: BLE001
+        print("國際盤即時抓取失敗：", e)
+        return None, {}
+    for sym in syms:
         try:
-            d = _close_series(yf.download(sym, period="5d", interval="5m", progress=False, auto_adjust=False))
-            dd = _close_series(yf.download(sym, period="10d", interval="1d", progress=False, auto_adjust=False))
-            if d is None or dd is None or d.empty:
+            d = raw[sym]["Close"].dropna() if isinstance(raw.columns, pd.MultiIndex) else raw["Close"].dropna()
+            if d.empty:
                 continue
             idx = pd.to_datetime(d.index)
             idx = idx.tz_convert("Asia/Taipei") if idx.tz is not None else idx.tz_localize("Asia/Taipei")
             last_day = idx[-1].date()  # 用台北日期：期貨夜盤屬於隔天交易日
-            prev = [v for x, v in dd.items() if pd.to_datetime(x).date() < last_day]
-            if prev:
-                each[sym] = float(d.iloc[-1]) / float(prev[-1]) - 1
+            key = (sym, last_day)
+            if key not in _GLOBAL_PREV:
+                dd = _close_series(yf.download(sym, period="10d", interval="1d", progress=False, auto_adjust=False))
+                prev = [v for x, v in dd.items() if pd.to_datetime(x).date() < last_day] if dd is not None else []
+                _GLOBAL_PREV[key] = float(prev[-1]) if prev else None
+            if _GLOBAL_PREV[key]:
+                each[sym] = float(d.iloc[-1]) / _GLOBAL_PREV[key] - 1
         except Exception as e:  # noqa: BLE001
             print(sym, "即時抓取失敗：", e)
     return (float(np.mean(list(each.values()))) if each else None), each
@@ -884,6 +916,9 @@ class Live:
 
 
 def live():
+    if not S.is_trading_day(datetime.now(TPE)):
+        print("今天休市，不執行")
+        return
     bot0 = Live({}, {})
     status_sent = bot0.restore()  # 今天是否已發過開盤狀態（重啟不重發）
 
@@ -955,6 +990,7 @@ def live():
                 bot.mret = (r, chg, r - max(rs), r - min(rs))
             if q and next(iter(q.values())).get("date") not in (None, today.strftime("%Y%m%d")):
                 print("即時報價不是今天的（休市？），結束")
+                S.send_telegram("⚡ 今天盤中沒有即時報價（臨時休市／颱風假？），當沖停止盯盤", only_owner=True)
                 return
             for c in q:  # 開盤區間結束前就在跑的，ORB 才算得到區間
                 st = bot.st.get(c)

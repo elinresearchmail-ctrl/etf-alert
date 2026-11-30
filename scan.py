@@ -25,6 +25,9 @@ def load_names() -> dict[str, str]:
 
 
 def main():
+    if not S.is_trading_day(datetime.now(TPE)):
+        print("今天休市，不掃描")
+        return
     sectors = S.load_sectors()
     tuned = S.load_best_params()
     names = load_names()
@@ -84,23 +87,23 @@ def main():
                 cl = p["close"].iloc[i][c]
                 ma = S.PARAMS["SHORT_EXIT_MA"]
                 lines.append(f"  空 {nm(c)} 收 {cl:.2f}｜部位約總資金 {size['short'][c]:.0%}"
-                             f"｜停損 {cl * (1 + S.stop_pct(p, c, i, 'SHORT_STOP')):.2f} 或站回{ma[2:]}日線 {p[ma].iloc[i][c]:.2f}")
+                             f"｜停損 {S.to_tick(cl * (1 + S.stop_pct(p, c, i, 'SHORT_STOP')), False):g} 或站回{ma[2:]}日線 {p[ma].iloc[i][c]:.2f}")
             lines.append("  ⚠️ 融券平盤以下不得放空：開盤低於今天收盤就不要追空")
         elif sig["mode"] == "拉回":
             c = sig["long"][0]
             cl = p["close"].iloc[i][c]
-            ex = ("回到前高 " + f"{sig['target']:.2f} 停利，跌破月線 {p['ma20'].iloc[i][c]:.2f} 出場"
+            ex = ("回到前高 " + f"{S.to_tick(sig['target'], False):g} 停利，跌破月線 {p['ma20'].iloc[i][c]:.2f} 出場"
                   if S.PARAMS["PULL_EXIT"] == "high" else
                   f"跌破{S.PARAMS['PULL_EXIT'][2:]}日線 {p[S.PARAMS['PULL_EXIT']].iloc[i][c]:.2f} 出場")
             lines.append(f"🔁 {sig['sector']}｜強勢股拉回")
             lines.append(f"  多 {nm(c)} 收 {cl:.2f}｜部位約總資金 {size['long'][c]:.0%}"
-                         f"｜停損 {cl * (1 - S.stop_pct(p, c, i, 'PULL_STOP')):.2f}｜{ex}")
+                         f"｜停損 {S.to_tick(cl * (1 - S.stop_pct(p, c, i, 'PULL_STOP')), True):g}｜{ex}")
         elif sig["mode"] == "多頭":
             lines.append(f"🚀 {sig['sector']}｜一起做多")
             for c in sig["long"]:
                 cl = p["close"].iloc[i][c]
                 lines.append(f"  多 {nm(c)} 收 {cl:.2f}｜部位約總資金 {size['long'][c]:.0%}"
-                             f"｜停損 {cl * (1 - S.stop_pct(p, c, i, 'LONG_STOP')):.2f} 或跌破{S.PARAMS['LONG_EXIT_MA'][2:]}日線 {p[S.PARAMS['LONG_EXIT_MA']].iloc[i][c]:.2f}")
+                             f"｜停損 {S.to_tick(cl * (1 - S.stop_pct(p, c, i, 'LONG_STOP')), True):g} 或跌破{S.PARAMS['LONG_EXIT_MA'][2:]}日線 {p[S.PARAMS['LONG_EXIT_MA']].iloc[i][c]:.2f}")
         else:
             s, w = sig["long"][0], sig["short"]
             lines.append(f"🔀 {sig['sector']}｜多強空弱（近60日相關 {sig['corr']:.2f}）")

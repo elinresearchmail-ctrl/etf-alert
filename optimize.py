@@ -137,7 +137,8 @@ def main():
     def pick(res):
         ok = [r for r in res if r["train"]["n"] >= MIN_TRADES_TRAIN and r["train"]["exp"] > 0
               and r["train"]["win"] >= MIN_WIN]
-        ok.sort(key=lambda r: (-round(r["train"]["win"], 2), -r["train"]["exp"]))
+        simple = lambda v: sum(bool(v.get(k)) for k in ("MA_ALIGN", "MA_ALIGN_SHORT", "PULL_ALIGN"))  # noqa: E731
+        ok.sort(key=lambda r: (-round(r["train"]["win"], 2), -round(r["train"]["exp"], 4), simple(r["v"])))
         chosen = next((r for r in ok if r["test"]["n"] >= MIN_TRADES_TEST and r["test"]["exp"] > 0
                        and r["test"]["win"] >= MIN_WIN), None)
         return ok, chosen
@@ -157,7 +158,15 @@ def main():
         lines += ["", f"{icon}【{side}｜訓練期勝率前 5 名】（✅＝驗證期也有賺、勝率也 ≥{MIN_WIN:.0%}）"]
         if not ok:
             lines.append(f"❌ 沒有組合在訓練期同時「交易夠多」「平均有賺」「勝率 ≥{MIN_WIN:.0%}」")
-        for r in ok[:5]:
+        shown, seen = [], set()
+        for r in ok:  # 成績完全一樣的組合只列一個
+            sig = (r["train"]["n"], round(r["train"]["exp"], 5), r["test"]["n"], round(r["test"]["exp"], 5))
+            if sig not in seen:
+                seen.add(sig)
+                shown.append(r)
+            if len(shown) >= 5:
+                break
+        for r in shown:
             good = r["test"]["n"] >= MIN_TRADES_TEST and r["test"]["exp"] > 0 and r["test"]["win"] >= MIN_WIN
             lines += [f"{'✅' if good else '❌'} {label(r['v'])}",
                       f"   訓練 {fmt(r['train'])}", f"   驗證 {fmt(r['test'])}｜最大回撤 {r['test']['dd']:.1%}"]
