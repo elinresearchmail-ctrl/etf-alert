@@ -58,16 +58,36 @@ def tick(p: float) -> float:
 
 def limit_prices(prev: float) -> tuple[float, float]:
     """台股漲停價、跌停價（依升降單位取整）。"""
+    import math
     up, dn = prev * 1.1, prev * 0.9
-    up = int(up / tick(up) + 1e-9) * tick(up)
-    dn = -int(-dn / tick(dn) + 1e-9) * tick(dn)
+    up = math.floor(round(up / tick(up), 6)) * tick(up)   # 漲停價往下取整
+    dn = math.ceil(round(dn / tick(dn), 6)) * tick(dn)    # 跌停價往上取整
     return round(up, 2), round(dn, 2)
+
+
+def to_tick(x: float, up: bool) -> float:
+    """依台股升降單位取整：up=True 往上、False 往下。"""
+    import math
+    t = tick(x)
+    n = round(x / t, 6)
+    return round((math.ceil(n) if up else math.floor(n)) * t, 2)
+
+
+def fit_levels(prev: float, side: int, stop: float, target: float | None) -> tuple[float, float | None]:
+    """停損、停利一定落在當天漲跌停之間，並取整到升降單位（往對自己保守的方向）。"""
+    up, dn = limit_prices(prev)
+    if side == 1:
+        stop = to_tick(max(stop, dn), up=True)
+        target = None if target is None else to_tick(min(target, up), up=False)
+    else:
+        stop = to_tick(min(stop, up), up=False)
+        target = None if target is None else to_tick(max(target, dn), up=True)
+    return stop, target
 
 
 def short_cap(prev: float) -> float:
     """空單停損上限：昨收 +7%（依升降單位往下取整）。"""
-    x = prev * (1 + SHORT_STOP_MAX)
-    return round(int(x / tick(x) + 1e-9) * tick(x), 2)
+    return to_tick(prev * (1 + SHORT_STOP_MAX), up=False)
 
 GRIDS = {
     "ORB": {"range_min": [15, 30], "vol_mult": [1.0, 1.5], "target_r": [1.5, 2.0, 3.0],
@@ -349,6 +369,7 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
             return None  # 漲停買不到
         stop = cap_stop(entry, stop, side)
         stop = min(stop, short_cap(prev_close)) if side == -1 else max(stop, dn_px)
+        stop, target = fit_levels(prev_close, side, stop, target or None)
         if abs(stop / entry - 1) < MIN_STOP:
             return None
         peak = entry
@@ -551,11 +572,12 @@ def optimize():
     split = len(days) * 2 // 3
     train, test = days[:split], days[split:]
     min_train, min_test = int(os.environ.get("MIN_TRADES_TRAIN", "15")), int(os.environ.get("MIN_TRADES_TEST", "5"))
+    min_win = float(os.environ.get("MIN_WIN", "0.33"))  # 勝率低於 33% 直接淘汰（訓練、驗證都要過）
     lines = [f"⚡ 當沖策略篩選（Yahoo 5 分 K，{days[0]:%m/%d}–{days[-1]:%m/%d} 共 {len(days)} 天）",
              f"訓練 {train[0]:%m/%d}–{train[-1]:%m/%d}｜驗證 {test[0]:%m/%d}–{test[-1]:%m/%d}",
              f"股票池：族群股＋每天成交值前 {TOP_N} 大｜加權指數 {'有' if index else '缺'}｜費半 {'有' if us else '缺'}｜即時國際盤 {'有' if asia else '缺'}",
              f"已扣成本 {COST:.2%}／筆（手續費＋當沖稅 0.15%）；13:15 強制平倉",
-             f"門檻：訓練 ≥{min_train} 筆且每筆有賺；驗證 ≥{min_test} 筆也有賺"]
+             f"門檻：訓練 ≥{min_train} 筆且每筆有賺；驗證 ≥{min_test} 筆也有賺；勝率兩段都要 ≥{min_win:.0%}"]
     chosen, all_res = {}, []
     for strat, grid in GRIDS.items():
         rows = []
@@ -566,18 +588,20 @@ def optimize():
             rows.append({"strategy": strat, "prm": prm, "train": tr, "test": te})
             print(f"[{strat}] {label(strat, prm)}  訓練 {fmt(tr)}  驗證 {fmt(te)}", flush=True)
         all_res += rows
-        ok = [r for r in rows if r["train"]["n"] >= min_train and r["train"]["exp"] > 0]
+        ok = [r for r in rows if r["train"]["n"] >= min_train and r["train"]["exp"] > 0 and r["train"]["win"] >= min_win]
         ok.sort(key=lambda r: (-round(r["train"]["win"], 2), -r["train"]["exp"]))
-        best = next((r for r in ok if r["test"]["n"] >= min_test and r["test"]["exp"] > 0), None)
+        best = next((r for r in ok if r["test"]["n"] >= min_test and r["test"]["exp"] > 0
+                     and r["test"]["win"] >= min_win), None)
         lines += ["", f"【{NAMES[strat]}】{len(rows)} 組，訓練期過關 {len(ok)} 組"]
         if not ok:  # 沒過關也列出最接近的 3 組，看是筆數不夠還是虧錢
             near = sorted(rows, key=lambda r: -r["train"]["exp"] if r["train"]["n"] else 9)[:3]
             lines.append("最接近的組合（未過關）：")
             for r in near:
-                why = "筆數不足" if r["train"]["n"] < min_train else "扣成本後虧損"
+                why = ("筆數不足" if r["train"]["n"] < min_train else "扣成本後虧損" if r["train"]["exp"] <= 0
+                       else f"勝率低於 {min_win:.0%}")
                 lines += [f"✖ {label(strat, r['prm'])}（{why}）", f"   訓練 {fmt(r['train'])}", f"   驗證 {fmt(r['test'])}"]
         for r in ok[:3]:
-            good = r["test"]["n"] >= min_test and r["test"]["exp"] > 0
+            good = r["test"]["n"] >= min_test and r["test"]["exp"] > 0 and r["test"]["win"] >= min_win
             lines += [f"{'✅' if good else '❌'} {label(strat, r['prm'])}", f"   訓練 {fmt(r['train'])}", f"   驗證 {fmt(r['test'])}"]
         if best:
             chosen[strat] = best
@@ -796,6 +820,9 @@ class Live:
             return
         stop = cap_stop(price, stop, side)
         stop = min(stop, short_cap(s["prev"])) if side == -1 else max(stop, dn)
+        stop, target = fit_levels(s["prev"], side, stop, target)
+        if target is not None and ((side == 1 and target <= price) or (side == -1 and target >= price)):
+            target = None  # 停利價已經不在獲利方向（例如貼近漲停），改成只用停損＋13:15 平倉
         if abs(stop / price - 1) < MIN_STOP:
             print(f"略過 {name}：停損距離太近（{abs(stop / price - 1):.2%}）")
             return

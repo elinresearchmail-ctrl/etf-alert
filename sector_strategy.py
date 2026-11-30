@@ -46,7 +46,15 @@ PARAMS = {
     "LONG_EXIT_MA": "ma10",   # 做多跌破哪條均線出場（ma10 / ma20）
     "SPLIT_NEAR_HIGH": 1.0,   # 分化期：龍頭收盤 ≥ 20 日高點 × 這個值（0.97 = 離新高 3% 內）
     "MA_TREND": True,         # 強勢股才做多：收盤站上 5 日線和 10 日線；放空反之（跌破 5 日和 10 日線）
-    "MA_ALIGN": False,        # 另外要求均線排列：做多 5 日線 > 10 日線、放空 5 日線 < 10 日線
+    "MA_ALIGN": False,        # 做多另外要求 5 日線 > 10 日線（多頭排列）
+    "MA_ALIGN_SHORT": False,  # 放空另外要求 5 日線 < 10 日線（空頭排列）
+    # ---- 強勢股拉回（不限族群起漲：多頭趨勢中的個股回檔後再站上 5、10 日線就買）----
+    "PULL_DEPTH": 0.05,       # 近 5 天從 10 日高點回檔至少 5%
+    "PULL_TOUCH": "ma20",     # 回檔期間最低價碰到哪條均線（ma10 / ma20）
+    "PULL_EXIT": "high",      # 出場：high＝回到前波高點停利（或跌破月線）；ma10／ma20＝跌破均線
+    "PULL_STOP": 0.045,       # 停損（上限 4.5%）
+    "PULL_ALIGN": True,       # 要求 5 日 > 10 日 > 20 日線（多頭排列）
+    "PULL_MAX": 2,            # 每天最多幾檔
     # ---- 做空 ----
     "BREADTH_DOWN": 0.3,      # 起跌期：站上 20 日線的比例 ≤ 這個（＝7 成以上跌破月線）
     "VALUE_RATIO_SHORT": 1.3, # 做空也要量能放大（有人在倒貨）
@@ -284,16 +292,55 @@ def ratio_series(p, s: str, w: str) -> pd.Series:
     return p["close"][s] / p["close"][w]
 
 
-def ma_ok(p, c: str, i: int, side: int) -> bool:
+def ma_ok(p, c: str, i: int, side: int, align: bool | None = None) -> bool:
     """均線條件：做多要站上 5 日、10 日線（可再要求 5 日 > 10 日），放空反之。"""
+    if align is None:
+        align = PARAMS.get("MA_ALIGN") if side == 1 else PARAMS.get("MA_ALIGN_SHORT")
     if not PARAMS.get("MA_TREND", True):
         return True
     cl, m5, m10 = p["close"].iloc[i].get(c), p["ma5"].iloc[i].get(c), p["ma10"].iloc[i].get(c)
     if any(x is None or pd.isna(x) for x in (cl, m5, m10)):
         return False
     if side == 1:
-        return cl > m5 and cl > m10 and (not PARAMS.get("MA_ALIGN") or m5 > m10)
-    return cl < m5 and cl < m10 and (not PARAMS.get("MA_ALIGN") or m5 < m10)
+        return cl > m5 and cl > m10 and (not align or m5 > m10)
+    return cl < m5 and cl < m10 and (not align or m5 < m10)
+
+
+LONG_MODES = ("多頭", "拉回")
+
+
+def pullback_signals(p, sectors, i: int, busy: set, taken: set) -> list[dict]:
+    """強勢股拉回：多頭趨勢（站上月線、月線上揚、可要求均線多頭排列）的個股，
+    近 5 天從 10 日高點回檔 ≥ PULL_DEPTH 且低點碰到 10／20 日線，今天收紅並重新站上 5、10 日線。"""
+    if i < 25:
+        return []
+    sec_of = {c: name for name, cs in sectors.items() for c in cs}
+    cand = []
+    for c, name in sec_of.items():
+        if name in busy or c in taken or c not in p["close"].columns:
+            continue
+        cl, m5, m10, m20 = (p[k].iloc[i].get(c) for k in ("close", "ma5", "ma10", "ma20"))
+        if any(x is None or pd.isna(x) for x in (cl, m5, m10, m20)):
+            continue
+        if not (cl > m20 and m20 > p["ma20"].iloc[i - 5][c] and m10 > m20):
+            continue
+        if PARAMS["PULL_ALIGN"] and not (m5 > m10 > m20):
+            continue
+        hi10 = p["high"][c].iloc[i - 10:i].max()
+        lo5 = p["low"][c].iloc[i - 5:i].min()
+        if pd.isna(hi10) or pd.isna(lo5) or lo5 > hi10 * (1 - PARAMS["PULL_DEPTH"]):
+            continue
+        touch = (p["low"][c].iloc[i - 3:i] <= p[PARAMS["PULL_TOUCH"]][c].iloc[i - 3:i] * 1.005).any()
+        if not touch or cl <= p["close"][c].iloc[i - 1] or not ma_ok(p, c, i, 1, align=False):
+            continue
+        cand.append((p["ret20"].iloc[i].get(c, 0) or 0, c, name, hi10))
+    out, used = [], set()
+    for _, c, name, hi10 in sorted(cand, reverse=True):
+        if name in used or len(out) >= PARAMS["PULL_MAX"]:
+            continue
+        used.add(name)
+        out.append({"sector": name, "mode": "拉回", "long": [c], "short": None, "target": float(hi10), "info": None})
+    return out
 
 
 def entry_signals(p, sectors, i: int, busy: set[str] | None = None, cache: dict | None = None,
@@ -337,15 +384,19 @@ def entry_signals(p, sectors, i: int, busy: set[str] | None = None, cache: dict 
                     legs.append(c)
             if legs:
                 out.append({"sector": sec["sector"], "mode": "空頭", "long": [], "short": legs, "info": sec})
+    if "拉回" in PARAMS["MODES"]:
+        taken = {c for o in out for c in (o["long"] or [])}
+        out += pullback_signals(p, sectors, i, busy | {o["sector"] for o in out}, taken)
     return out
 
 
 def size_position(p, sig: dict, i: int, equity: float) -> dict:
     """依風險 1%、族群上限 20%、波動度配金額。回傳各腳金額（元）。"""
     risk, cap = PARAMS["RISK_PER_TRADE"] * equity, PARAMS["SECTOR_CAP"] * equity
-    if sig["mode"] == "多頭":
+    if sig["mode"] in LONG_MODES:
+        key = "PULL_STOP" if sig["mode"] == "拉回" else "LONG_STOP"
         per = cap / len(sig["long"])
-        return {"long": {c: min(risk / len(sig["long"]) / stop_pct(p, c, i, "LONG_STOP"), per) for c in sig["long"]}, "short": {}}
+        return {"long": {c: min(risk / len(sig["long"]) / stop_pct(p, c, i, key), per) for c in sig["long"]}, "short": {}}
     if sig["mode"] == "空頭":
         per = cap / len(sig["short"])
         return {"long": {}, "short": {c: min(risk / len(sig["short"]) / stop_pct(p, c, i, "SHORT_STOP"), per) for c in sig["short"]}}

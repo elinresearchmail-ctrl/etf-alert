@@ -23,6 +23,7 @@ import sector_strategy as S
 
 MIN_TRADES_TRAIN = int(os.environ.get("MIN_TRADES_TRAIN", "15"))
 MIN_TRADES_TEST = int(os.environ.get("MIN_TRADES_TEST", "5"))
+MIN_WIN = float(os.environ.get("MIN_WIN", "0.33"))  # 勝率低於 33% 的組合直接淘汰（訓練、驗證都要過）
 
 LONG_GRID = {
     "MODES": [["多頭"], ["配對"], ["多頭", "配對"]],
@@ -40,7 +41,15 @@ SHORT_GRID = {
     "SHORT_EXIT_MA": ["ma10", "ma20"],
     "VALUE_RATIO_SHORT": [1.0, 1.3],
     "BREADTH_DOWN": [0.3, 0.5],
-    "MA_ALIGN": [False, True],          # 都要跌破 5、10 日線；True 再加 5 日線 < 10 日線
+    "MA_ALIGN_SHORT": [False, True],    # 都要跌破 5、10 日線；True 再加 5 日線 < 10 日線
+}
+PULL_GRID = {
+    "MODES": [["拉回"]],
+    "PULL_DEPTH": [0.05, 0.08],
+    "PULL_TOUCH": ["ma10", "ma20"],
+    "PULL_EXIT": ["high", "ma10", "ma20"],
+    "PULL_STOP": [0.03, 0.045, "atr1.5"],
+    "PULL_ALIGN": [False, True],
 }
 
 
@@ -77,11 +86,16 @@ def stop_txt(x):
 def label(v):
     mode = "+".join(v["MODES"])
     bits = [mode]
+    if "拉回" in v["MODES"]:
+        return "｜".join(["強勢股拉回", f"回檔≥{v['PULL_DEPTH']:.0%}", f"碰{v['PULL_TOUCH'][2:]}日線",
+                         "多頭排列" if v["PULL_ALIGN"] else "站上月線",
+                         "回前高停利" if v["PULL_EXIT"] == "high" else f"破{v['PULL_EXIT'][2:]}日線出",
+                         stop_txt(v["PULL_STOP"]), "再站上5、10日線進場"])
     if "空頭" in v["MODES"]:
         return "｜".join(bits + ["只空最弱" if v["SHORT_WEAKEST_ONLY"] else "空最弱兩檔", stop_txt(v["SHORT_STOP"]),
                                  f"站回{v['SHORT_EXIT_MA'][2:]}日線補", f"{1 - v['BREADTH_DOWN']:.0%}跌破月線",
                                  f"量能{v['VALUE_RATIO_SHORT']}x",
-                                 "破5、10日線＋空頭排列" if v.get("MA_ALIGN") else "破5、10日線"])
+                                 "破5、10日線＋空頭排列" if v.get("MA_ALIGN_SHORT") else "破5、10日線"])
     if "多頭" in v["MODES"]:
         bits += ["只買龍頭" if v["LEADER_ONLY"] else "龍頭+次強", stop_txt(v["LONG_STOP"]), f"破{v['LONG_EXIT_MA'][2:]}日線出"]
     if "配對" in v["MODES"]:
@@ -121,27 +135,30 @@ def main():
         return res
 
     def pick(res):
-        ok = [r for r in res if r["train"]["n"] >= MIN_TRADES_TRAIN and r["train"]["exp"] > 0]
+        ok = [r for r in res if r["train"]["n"] >= MIN_TRADES_TRAIN and r["train"]["exp"] > 0
+              and r["train"]["win"] >= MIN_WIN]
         ok.sort(key=lambda r: (-round(r["train"]["win"], 2), -r["train"]["exp"]))
-        chosen = next((r for r in ok if r["test"]["n"] >= MIN_TRADES_TEST and r["test"]["exp"] > 0), None)
+        chosen = next((r for r in ok if r["test"]["n"] >= MIN_TRADES_TEST and r["test"]["exp"] > 0
+                       and r["test"]["win"] >= MIN_WIN), None)
         return ok, chosen
 
     print(f"訓練期 {dates[61]:%Y/%m/%d}–{dates[split - 1]:%Y/%m/%d}，驗證期 {dates[split]:%Y/%m/%d}–{dates[-1]:%Y/%m/%d}")
-    results = evaluate(LONG_GRID, "多方") + evaluate(SHORT_GRID, "空方")
+    results = evaluate(LONG_GRID, "多方") + evaluate(PULL_GRID, "拉回") + evaluate(SHORT_GRID, "空方")
     total = len(results)
     lines = [f"🧪 多空策略篩選（{total} 種組合）",
              f"訓練期 {dates[61]:%Y/%m/%d}–{dates[split - 1]:%Y/%m/%d}｜驗證期 {dates[split]:%Y/%m/%d}–{dates[-1]:%Y/%m/%d}",
              f"門檻：訓練期至少 {MIN_TRADES_TRAIN} 筆、平均每筆要賺；驗證期至少 {MIN_TRADES_TEST} 筆、也要賺",
+             f"勝率門檻：訓練期、驗證期勝率都要 ≥{MIN_WIN:.0%}，低於的組合直接淘汰",
              "已模擬：開盤漲停買不到、平盤下不得放空、跌停賣不掉"]
     final = {}
     chosen_any = {}
-    for side, icon in (("多方", "🐂"), ("空方", "🐻")):
+    for side, icon in (("多方", "🐂"), ("拉回", "🔁"), ("空方", "🐻")):
         ok, chosen = pick([r for r in results if r["side"] == side])
-        lines += ["", f"{icon}【{side}｜訓練期勝率前 5 名】（✅＝驗證期也有賺）"]
+        lines += ["", f"{icon}【{side}｜訓練期勝率前 5 名】（✅＝驗證期也有賺、勝率也 ≥{MIN_WIN:.0%}）"]
         if not ok:
-            lines.append("❌ 沒有組合在訓練期同時「交易夠多」又「平均有賺」")
+            lines.append(f"❌ 沒有組合在訓練期同時「交易夠多」「平均有賺」「勝率 ≥{MIN_WIN:.0%}」")
         for r in ok[:5]:
-            good = r["test"]["n"] >= MIN_TRADES_TEST and r["test"]["exp"] > 0
+            good = r["test"]["n"] >= MIN_TRADES_TEST and r["test"]["exp"] > 0 and r["test"]["win"] >= MIN_WIN
             lines += [f"{'✅' if good else '❌'} {label(r['v'])}",
                       f"   訓練 {fmt(r['train'])}", f"   驗證 {fmt(r['test'])}｜最大回撤 {r['test']['dd']:.1%}"]
         if chosen:

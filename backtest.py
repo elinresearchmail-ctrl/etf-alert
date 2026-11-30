@@ -70,7 +70,21 @@ def should_exit(pos, p, i, sec_now):
     ret = pos_pnl(pos, p, i) / pos_base(pos)
     pos["peak"] = max(pos["peak"], ret)
     stage = (sec_now or {}).get("stage")
-    if pos["mode"] == "多頭":
+    if pos["mode"] == "拉回":
+        c = next(iter(pos["long"]))
+        close = p["close"].iloc[i][c]
+        if ret <= -pos["stop"]:
+            return "停損"
+        if P["PULL_EXIT"] == "high":
+            if pos.get("target") and close >= pos["target"]:
+                return "回到前高停利"
+            if close < p["ma20"].iloc[i][c]:
+                return "跌破月線"
+        elif close < p[P["PULL_EXIT"]].iloc[i][c]:
+            return "跌破均線"
+        if pos["peak"] >= P["TRAIL_TRIGGER"] and close < p["ma5"].iloc[i][c]:
+            return "移動停利"
+    elif pos["mode"] == "多頭":
         if stage == "退潮":
             return "族群退潮"
         c = next(iter(pos["long"]))
@@ -148,7 +162,7 @@ def run(p, sectors, start: int = 61, end: int | None = None, cache: dict | None 
                 skipped["漲停買不到" if any(gap(p, i, c) >= S.PARAMS["LIMIT_UP"] for c in sig["long"]) else "平盤下不得放空"] += 1
                 continue
             size = S.size_position(p, sig, i - 1, BASE)
-            if sig["mode"] == "多頭":
+            if sig["mode"] in S.LONG_MODES:
                 legs = [({c: a}, {}) for c, a in size["long"].items()]
             elif sig["mode"] == "空頭":
                 legs = [({}, {c: a}) for c, a in size["short"].items()]
@@ -159,10 +173,11 @@ def run(p, sectors, start: int = 61, end: int | None = None, cache: dict | None 
                 if any(np.isnan(v) or v <= 0 for v in entry.values()):
                     continue
                 key = next(iter(lg or sh))
-                stop = (S.stop_pct(p, key, i - 1, "LONG_STOP") if sig["mode"] == "多頭" else
+                stop = (S.stop_pct(p, key, i - 1, "PULL_STOP") if sig["mode"] == "拉回" else
+                        S.stop_pct(p, key, i - 1, "LONG_STOP") if sig["mode"] == "多頭" else
                         S.stop_pct(p, key, i - 1, "SHORT_STOP") if sig["mode"] == "空頭" else min(S.PARAMS["PAIR_STOP"], S.MAX_STOP))
                 open_pos.append({"sector": sig["sector"], "mode": sig["mode"], "long": lg, "short": sh,
-                                 "entry": entry, "entry_i": i, "peak": 0.0, "stop": stop})
+                                 "entry": entry, "entry_i": i, "peak": 0.0, "stop": stop, "target": sig.get("target")})
             busy.add(sig["sector"])
         pending_entries = []
 
@@ -173,7 +188,7 @@ def run(p, sectors, start: int = 61, end: int | None = None, cache: dict | None 
                 continue
             c = next(iter(pos["long"] or pos["short"]))
             e = pos["entry"][c]
-            if pos["mode"] == "多頭":
+            if pos["mode"] in S.LONG_MODES:
                 stop_px = e * (1 - pos["stop"])
                 if px(p, "low", i, c) > stop_px:
                     continue
@@ -184,7 +199,7 @@ def run(p, sectors, start: int = 61, end: int | None = None, cache: dict | None 
                     continue
                 fill = max(px(p, "open", i, c), stop_px) if pos["entry_i"] < i else stop_px
             amt = sum(pos["long"].values()) or sum(pos["short"].values())
-            gross = amt * ((fill / e - 1) if pos["mode"] == "多頭" else -(fill / e - 1))
+            gross = amt * ((fill / e - 1) if pos["mode"] in S.LONG_MODES else -(fill / e - 1))
             net = gross - S.round_trip_cost(sum(pos["long"].values()), sum(pos["short"].values()))
             realized += net
             open_pos.remove(pos)
