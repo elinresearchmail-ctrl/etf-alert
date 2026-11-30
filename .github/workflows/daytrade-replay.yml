@@ -1,0 +1,28 @@
+name: 當沖策略回放
+
+on:
+  # 上傳這個檔案時，馬上回放今天
+  push:
+    paths:
+      - ".github/workflows/daytrade-replay.yml"
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "要回放的日期 YYYY-MM-DD（空白＝今天；只能回放最近 60 天）"
+        default: ""
+
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -q pandas numpy pyyaml yfinance cryptography
+      - name: Replay
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.ARB_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.ARB_CHAT_ID }}
+        run: python daytrade.py replay "${{ github.event.inputs.date }}"
