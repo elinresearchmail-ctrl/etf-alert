@@ -8,7 +8,7 @@ on:
       - "sectors.yaml"
       - ".github/workflows/daytrade-optimize.yml"
   schedule:
-    # 每個交易日台北時間 14:47（UTC 06:47）收盤後，用最新 60 天資料重新篩選，隔天開盤就套用
+    # 每個交易日台北時間 14:47（UTC 06:47）收盤後：先存今天的 5 分 K，再用累積的資料重新篩選，隔天開盤就套用
     - cron: "47 6 * * 1-5"
   workflow_dispatch:
 
@@ -18,29 +18,36 @@ permissions:
 jobs:
   optimize:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - run: pip install -q pandas numpy pyyaml yfinance cryptography
+      - name: 收集今天的 5 分 K（存進 data5m/，回測資料越存越多）
+        continue-on-error: true
+        run: python daytrade.py collect
       - name: Optimize
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.ARB_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.ARB_CHAT_ID }}
         run: python daytrade.py optimize
-      - name: 儲存選出的策略
+      - name: 儲存選出的策略和 5 分 K 資料
+        if: always()
         run: |
-          [ -f daytrade_params.json ] || exit 0
-          cp daytrade_params.json /tmp/dt.json
+          mkdir -p /tmp/keep/data5m
+          [ -f daytrade_params.json ] && cp daytrade_params.json /tmp/keep/
+          [ -d data5m ] && cp data5m/*.csv.gz /tmp/keep/data5m/ 2>/dev/null || true
           git config user.name "etf-alert-bot"
           git config user.email "etf-alert-bot@users.noreply.github.com"
           git fetch -q origin main
           git reset -q --hard origin/main
-          cp /tmp/dt.json daytrade_params.json
-          git add daytrade_params.json
+          [ -f /tmp/keep/daytrade_params.json ] && cp /tmp/keep/daytrade_params.json .
+          mkdir -p data5m && cp /tmp/keep/data5m/* data5m/ 2>/dev/null || true
+          git add -A data5m
+          [ -f daytrade_params.json ] && git add daytrade_params.json
           if ! git diff --cached --quiet; then
-            git commit -q -m "update daytrade params"
+            git commit -q -m "update daytrade params / 5m data"
             git push -q origin HEAD:main
           fi

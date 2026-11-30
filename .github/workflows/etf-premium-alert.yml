@@ -2,8 +2,9 @@ name: ETF 折溢價即時通知
 
 on:
   schedule:
-    # 每小時跑一次：平日 08:00–13:30 啟動就進入盤中監控（漏跑會在下一小時自動補上），其他時間只登記新朋友
-    - cron: "17 * * * *"
+    # 每 10 分鐘跑一次（台北時間 07:00–24:00）：平日 08:00–13:30 啟動就進入盤中監控；
+    # 其他時間處理新朋友加入、回覆股票查詢（輸入代號約 10 分鐘內回覆；盤中 30 秒內）
+    - cron: "*/10 23,0-15 * * *"
     # 開盤前多加兩次，避免 GitHub 排程延遲
     - cron: "35 0 * * 1-5"
     - cron: "48 0 * * 1-5"
@@ -29,7 +30,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -q cryptography requests
+      - run: pip install -q cryptography requests pandas numpy pyyaml yfinance
       - name: Run
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.ARB_BOT_TOKEN }}
