@@ -24,11 +24,11 @@ jobs:
       - run: pip install -q pandas numpy pyyaml yfinance cryptography
       - id: day
         run: echo "d=$(TZ=Asia/Taipei date +%Y%m%d)" >> "$GITHUB_OUTPUT"
-      - id: mark
-        uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
-          path: .status_sent
-          key: daytrade-status-${{ steps.day.outputs.d }}
+          path: daytrade_state.json
+          key: dt-state-${{ steps.day.outputs.d }}-${{ github.run_id }}
+          restore-keys: dt-state-${{ steps.day.outputs.d }}-
       - name: Live
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.ARB_BOT_TOKEN }}
@@ -39,6 +39,9 @@ jobs:
           if [ "$DOW" -gt 5 ] || [ "$((10#$HM))" -lt 800 ] || [ "$((10#$HM))" -ge 1315 ]; then
             echo "不在盤中時段，結束"; exit 0
           fi
-          if [ "${{ steps.mark.outputs.cache-hit }}" != "true" ]; then export SEND_STATUS=1; fi
-          touch .status_sent
           python daytrade.py live
+      - if: always() && hashFiles('daytrade_state.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: daytrade_state.json
+          key: dt-state-${{ steps.day.outputs.d }}-${{ github.run_id }}
