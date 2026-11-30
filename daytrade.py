@@ -104,14 +104,18 @@ def short_cap(prev: float) -> float:
 
 GRIDS = {
     "ORB": {"range_min": [15, 30], "vol_mult": [1.0, 1.5], "target_r": [1.5, 2.0, 3.0],
-            "stop": ["mid", "edge"], "side": ["long", "both"], "min_width": [0.005, 0.01], "mkt": [None, 0.0, "swing"], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
-    "LEAD": {"start": ["09:30", "10:00"], "exit": ["vwap", "trail1.5"], "need_hot": [True, False], "mkt": [None, 0.0, "swing"], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
+            "stop": ["mid", "edge"], "side": ["long", "both"], "min_width": [0.005, 0.01], "mkt": [None, "swing", "high"], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
+    "LEAD": {"start": ["09:30", "10:00"], "exit": ["vwap", "trail1.5"], "need_hot": [True, False], "mkt": [None, 0.0, "swing", "high"], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
     "FADE": {"gap": [0.02, 0.03, 0.05], "trigger": ["gap", "rise"], "only_weak": [True, False],
-             "start": ["09:05", "09:15"], "target": ["prevclose", "r2"], "mkt": [None, 0.005, 0.0, "swing"], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
-    "MOMO": {"start": ["09:15", "09:45"], "up": [0.02, 0.04], "mkt": [0.0, 0.005, "swing"], "vol_mult": [1.0, 1.5],
+             "start": ["09:05", "09:15"], "target": ["prevclose", "r2"], "mkt": [None, "swing"], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
+    "MOMO": {"start": ["09:15", "09:45"], "up": [0.02, 0.04], "mkt": [0.0, 0.005, "swing", "high"], "vol_mult": [1.0, 1.5],
              "exit": ["vwap", "trail1.5"], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
+    # 紅盤拉回轉強做多：開高的強勢股拉回跌破 VWAP 後重新站回（大盤創高不能空時，反過來做多）
+    "DIP": {"gap": [0.02, 0.03, 0.05], "start": ["09:15", "09:45"], "exit": ["vwap", "hod"],
+            "mkt": [None, "high", "swing"], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
 }
-NAMES = {"ORB": "開盤區間突破", "LEAD": "強勢龍頭追價", "FADE": "紅盤衝高回落放空", "MOMO": "強勢股順勢做多"}
+NAMES = {"ORB": "開盤區間突破", "LEAD": "強勢龍頭追價", "FADE": "紅盤衝高回落放空", "MOMO": "強勢股順勢做多",
+         "DIP": "紅盤拉回轉強做多"}
 TOP_N = int(os.environ.get("DT_TOP_N", "100"))   # 每天成交值前 N 大納入股票池
 
 
@@ -416,6 +420,17 @@ def kbar_ok(mode, side: int, o, h, l, c, po, pc) -> bool:
 K_LABEL = {None: "", "body": "｜K棒確認（多紅K收高、空黑K收低）", "pattern": "｜K線型態（吞噬／錘子／流星）"}
 
 
+NEAR_HIGH = float(os.environ.get("DT_NEAR_HIGH", "0.003"))  # 指數離當日高點 0.3% 內＝還在創高
+
+
+def short_ok(st) -> bool:
+    """固定規則：加權指數紅盤而且還在當日高點附近（一直創高）就不放空；急殺、翻黑、離高點有距離才可以空。"""
+    if not st:
+        return True
+    r, chg, off_hi, off_lo = st if isinstance(st, tuple) else (st, 0.0, -1.0, 0.0)
+    return not (r > 0 and off_hi > -NEAR_HIGH)
+
+
 def neg(thr):
     return -thr if isinstance(thr, (int, float)) else thr
 
@@ -429,6 +444,8 @@ def mkt_ok(st, side: int, thr) -> bool:
     if st is None:
         return False
     r, chg, off_hi, off_lo = st if isinstance(st, tuple) else (st, 0.0, 0.0, 0.0)
+    if thr == "high":  # 大盤紅盤而且還在當日高點附近（一直創高）：只做多
+        return side == 1 and r > 0 and off_hi > -NEAR_HIGH
     if thr == "swing":
         if side == 1:
             return r >= 0 or chg >= JUMP_15M or off_lo >= JUMP_HL
@@ -520,7 +537,7 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
                     return None
                 return run_trade(k + 1, 1, stop, o[k + 1] + prm["target_r"] * risk)
             if prm["side"] == "both" and c[k] < rl and vol_ok and o[min(k + 1, len(o) - 1)] >= prev_close \
-                    and mkt_ok(mret(k), -1, neg(prm.get("mkt"))) and xok(k, -1):
+                    and mkt_ok(mret(k), -1, neg(prm.get("mkt"))) and short_ok(mret(k)) and xok(k, -1):
                 stop = mid if prm["stop"] == "mid" else rh
                 risk = stop - o[k + 1] if k + 1 < len(o) else 0
                 if risk <= 0:
@@ -554,7 +571,7 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
             if prm["trigger"] == "rise" and hmax[k] < trig:
                 continue  # 盤中還沒漲到門檻
             below_open = c[k] < o[0] if prm["trigger"] == "gap" else True
-            if below_open and c[k] < vwap[k] and mkt_ok(mret(k), -1, prm.get("mkt")) and xok(k, -1):
+            if below_open and c[k] < vwap[k] and mkt_ok(mret(k), -1, prm.get("mkt")) and short_ok(mret(k)) and xok(k, -1):
                 if k + 1 >= len(o) or o[k + 1] < prev_close:
                     return None  # 已經跌回平盤下，不追空
                 stop = hmax[k] * 1.002
@@ -579,6 +596,28 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
             if prm["exit"] == "vwap":
                 return run_trade(k + 1, 1, stop=vwap[k] * 0.99, target=None, vwap_exit=True)
             return run_trade(k + 1, 1, stop=o[min(k + 1, len(o) - 1)] * 0.97, target=None, trail=0.015)
+        return None
+
+    if strategy == "DIP":
+        if o[0] < prev_close * (1 + prm["gap"]):
+            return None
+        st = _hm(prm["start"])
+        dipped = False
+        for k in range(1, exit_i):
+            if c[k] < vwap[k]:
+                dipped = True
+                continue
+            if t[k] < st or not dipped:
+                continue
+            if not mkt_ok(mret(k), 1, prm["mkt"]) or not xok(k, 1) or c[k] >= up_px * 0.985:
+                continue
+            if k + 1 >= len(o):
+                return None
+            if prm["exit"] == "hod":
+                if hmax[k] < o[k + 1] * 1.01:
+                    return None  # 離今天高點不到 1%，扣掉成本沒什麼賺頭
+                return run_trade(k + 1, 1, stop=lmin[k] * 0.998, target=hmax[k])
+            return run_trade(k + 1, 1, stop=max(lmin[k] * 0.998, vwap[k] * 0.985), target=None, vwap_exit=True)
         return None
     return None
 
@@ -623,6 +662,8 @@ def mkt_label(prm, side=1):
         return "不看大盤"
     if m == "swing":
         return "大盤翻紅或急拉才做" if side == 1 else "大盤翻黑或急殺才空"
+    if m == "high":
+        return "大盤紅盤創高時才做多"
     if side == 1:
         return f"大盤≥{m:+.1%}才做"
     return "大盤翻黑才空" if m == 0 else f"大盤≤{m:+.1%}才空"
@@ -638,13 +679,16 @@ def label(strategy, prm):
 def _label2(strategy, prm):
     if strategy == "MOMO":
         return _label(strategy, prm)
-    if strategy == "ORB" and prm.get("side") == "both" and prm.get("mkt") is not None:
+    if strategy == "ORB" and prm.get("side") == "both" and prm.get("mkt") not in (None, "high"):
         return _label(strategy, prm) + ("｜順大盤（多要紅或急拉、空要黑或急殺）" if prm["mkt"] == "swing"
                                         else "｜順大盤（多要紅、空要黑）")
     return _label(strategy, prm) + f"｜{mkt_label(prm, -1 if strategy == 'FADE' else 1)}"
 
 
 def _label(strategy, prm):
+    if strategy == "DIP":
+        return (f"開盤跳空≥{prm['gap']:.0%}｜{prm['start']}後｜跌破VWAP後站回就買"
+                f"｜{'回今日高點停利' if prm['exit'] == 'hod' else '再破VWAP出'}")
     if strategy == "MOMO":
         return (f"{prm['start']}後｜漲≥{prm['up']:.0%}｜{mkt_label(prm, 1)}｜量{prm['vol_mult']}x"
                 f"｜{'破VWAP出' if prm['exit'] == 'vwap' else '回落1.5%出'}")
@@ -905,7 +949,7 @@ class Live:
                             if risk > 0:
                                 self.open("ORB", c, 1, s["price"], stop, s["price"] + prm["target_r"] * risk, send, name)
                         elif prm["side"] == "both" and bar["close"] < rl and vol_ok and s["price"] >= s["prev"] \
-                                and mkt_ok(self.mret, -1, neg(prm.get("mkt"))) \
+                                and mkt_ok(self.mret, -1, neg(prm.get("mkt"))) and short_ok(self.mret) \
                                 and self.xok("ORB", -1):
                             stop = mid if prm["stop"] == "mid" else rh
                             risk = stop - s["price"]
@@ -928,10 +972,26 @@ class Live:
                 below_open = bar["close"] < s["open"] if prm["trigger"] == "gap" else True
                 if hit and hm >= _hm(prm["start"]) and below_open and bar["close"] < s["vwap"] \
                         and s["price"] < s["vwap"] and (prm["trigger"] != "gap" or s["price"] < s["open"]) \
-                        and s["price"] >= s["prev"] and mkt_ok(self.mret, -1, prm.get("mkt")) and self.xok("FADE", -1):
+                        and s["price"] >= s["prev"] and mkt_ok(self.mret, -1, prm.get("mkt")) and short_ok(self.mret) and self.xok("FADE", -1):
                     stop = s["high"] * 1.002
                     target = s["prev"] if prm["target"] == "prevclose" else s["price"] - 2 * (stop - s["price"])
                     self.open("FADE", c, -1, s["price"], stop, target, send, name, note="紅盤現股當沖先賣")
+            # ---- DIP（紅盤拉回轉強做多）
+            prm = self.enabled.get("DIP")
+            if prm and ("DIP", c) not in self.done and s.get("open") and s["open"] >= s["prev"] * (1 + prm["gap"]):
+                if bar["close"] < s["vwap"]:
+                    s["dipped"] = True
+                elif s.get("dipped") and hm >= _hm(prm["start"]) and s["price"] > s["vwap"] \
+                        and mkt_ok(self.mret, 1, prm["mkt"]) and self.xok("DIP", 1):
+                    up_px, _ = limit_prices(s["prev"])
+                    if s["price"] < up_px * 0.985:
+                        if prm["exit"] == "hod":
+                            if s["high"] >= s["price"] * 1.01:  # 離今天高點至少 1% 才值得做
+                                self.open("DIP", c, 1, s["price"], s["low"] * 0.998, s["high"], send, name,
+                                          note="拉回後站回 VWAP｜停利＝今天高點")
+                        else:
+                            self.open("DIP", c, 1, s["price"], max(s["low"] * 0.998, s["vwap"] * 0.985), None, send, name,
+                                      note="拉回後站回 VWAP｜再跌破 VWAP 出場", vwap_exit=True)
             # ---- MOMO（強勢股順勢做多）
             prm = self.enabled.get("MOMO")
             if prm and ("MOMO", c) not in self.done and c in self.hot and hm >= _hm(prm["start"]) \
@@ -946,7 +1006,7 @@ class Live:
                               note=("跌破 VWAP 出場" if prm["exit"] == "vwap" else "從高點回落 1.5% 出場")
                               + (f"｜大盤 {self.mret[0]:+.2%}" if self.mret is not None else ""))
 
-    def open(self, strat, c, side, price, stop, target, send, name, note=""):
+    def open(self, strat, c, side, price, stop, target, send, name, note="", vwap_exit=None):
         s = self.st[c]
         up, dn = limit_prices(s["prev"])
         if side == -1 and (price >= up - tick(up) or (s.get("high") or 0) >= up):
@@ -967,7 +1027,9 @@ class Live:
         self.done.add((strat, c))
         self.pos[(strat, c)] = {"side": side, "entry": price, "stop": stop, "target": target, "peak": price,
                                 "t_in": datetime.now(TPE).strftime("%H:%M"),
-                                "name": name, "trail": strat in ("LEAD", "MOMO") and self.enabled[strat]["exit"] != "vwap"}
+                                "name": name, "trail": strat in ("LEAD", "MOMO") and self.enabled[strat]["exit"] != "vwap",
+                                "vwap_exit": vwap_exit if vwap_exit is not None else
+                                (strat in ("LEAD", "MOMO") and self.enabled[strat]["exit"] == "vwap")}
         arrow = "🟥 做多" if side == 1 else "🟩 放空"
         msg = [f"⚡ 當沖訊號｜{NAMES[strat]}", f"{arrow} {name} @ {price:.2f}", f"停損 {stop:.2f}"]
         if target:
@@ -1011,7 +1073,7 @@ class Live:
                 why = "停損"
             elif p["target"] and ((side == 1 and px >= p["target"]) or (side == -1 and px <= p["target"])):
                 why = "停利"
-            elif key[0] in ("LEAD", "MOMO") and not p["trail"] and px < s["vwap"]:
+            elif p.get("vwap_exit") and px < s["vwap"]:
                 why = "跌破 VWAP"
             elif p["trail"] and px <= p["peak"] * 0.985:
                 why = "高點回落 1.5%"
@@ -1078,7 +1140,7 @@ def live():
                       + [f"・{NAMES[k]}：{label(k, v)}" for k, v in enabled.items()]
                       + [f"🌏 費半昨晚 {bot.us:+.2%}" if bot.us is not None else "🌏 費半：抓不到",
                          "🌏 目前 " + ("｜".join(f"{GLOBAL_LIVE[k]} {v:+.2%}" for k, v in each.items()) or "抓不到"),
-                         f"漲停或碰過漲停的股票不放空｜空單停損最高：今天漲幅 +{SHORT_STOP_MAX:.0%}",
+                         f"漲停或碰過漲停的股票不放空｜大盤紅盤又在創高時不放空（可做多）｜空單停損最高：今天漲幅 +{SHORT_STOP_MAX:.0%}",
                          "訊號出現才會通知，沒訊號代表條件沒到"]))
     bot.save(status_sent)
     sent = lambda text: S.send_telegram(text)  # noqa: E731  發給所有訂閱者

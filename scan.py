@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
+import paper
 import sector_strategy as S
 
 TPE = timezone(timedelta(hours=8))
@@ -116,6 +117,21 @@ def main():
     lines += ["", "規則：賺10%後改用5日線移動停利；10個交易日沒賺到3%就出場；空單連2天漲停就回補",
               "僅為策略規則的機械式篩選，不構成投資建議"]
     S.send_telegram("\n".join(lines))
+
+    # ---- 實測成績：紙上交易更新＋今日報告（週最後一個交易日加發週報）
+    official_ok = day is not None and day.date() == today and last == today
+    events = []
+    if official_ok:
+        try:
+            events = paper.update(p, sectors, i, sigs, cache, nm)
+        except Exception as e:  # noqa: BLE001
+            print("紙上交易更新失敗：", repr(e))
+    try:
+        S.send_telegram(paper.daily_report(today, events, p, i, nm, official_ok))
+        if paper.last_trading_day_of_week(today):
+            S.send_telegram(paper.weekly_report(today))
+    except Exception as e:  # noqa: BLE001
+        print("實測報告失敗：", repr(e))
 
 
 if __name__ == "__main__":
