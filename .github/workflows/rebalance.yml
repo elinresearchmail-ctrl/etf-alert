@@ -1,0 +1,56 @@
+name: 成分股調整通知
+
+on:
+  schedule:
+    # 平日台北時間 15:41（UTC 07:41）收盤後檢查
+    - cron: "41 7 * * 1-5"
+  push:
+    paths:
+      - "rebalance.py"
+      - ".github/workflows/rebalance.yml"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "run＝照規則決定要不要發；report＝直接發完整報告"
+        default: "report"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rebalance
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -q pandas numpy pyyaml yfinance cryptography
+      - name: Check
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.ARB_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.ARB_CHAT_ID }}
+        run: |
+          if [ "${{ github.event_name }}" = "push" ] || [ "${{ github.event.inputs.mode }}" = "report" ]; then
+            python rebalance.py report
+          else
+            python rebalance.py
+          fi
+      - name: 儲存預估名單
+        run: |
+          [ -f rebalance_state.json ] || exit 0
+          cp rebalance_state.json /tmp/rb.json
+          git config user.name "etf-alert-bot"
+          git config user.email "etf-alert-bot@users.noreply.github.com"
+          git fetch -q origin main
+          git reset -q --hard origin/main
+          cp /tmp/rb.json rebalance_state.json
+          git add rebalance_state.json
+          if ! git diff --cached --quiet; then
+            git commit -q -m "update rebalance state"
+            git push -q origin HEAD:main
+          fi
