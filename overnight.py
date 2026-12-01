@@ -139,6 +139,17 @@ def optimize():
     train, test = range(25, split), range(split, n)
     iu = index_up_days()
     otc_codes = D.otc_set(list(hist))
+    otc_made = False
+    if not iu.get("otc") and otc_codes:  # Yahoo 沒有櫃買指數：用上櫃股成交值加權合成每天漲跌
+        oc = [c for c in otc_codes if c in hist]
+        if len(oc) >= 5:
+            cl = pd.DataFrame({c: hist[c]["close"] for c in oc})
+            val = cl * pd.DataFrame({c: hist[c]["volume"] for c in oc})
+            ret = cl.pct_change()
+            w = val.where(ret.notna())
+            avg = (ret * w).sum(axis=1) / w.sum(axis=1)
+            iu["otc"] = {pd.Timestamp(k).date(): bool(v > 0) for k, v in avg.dropna().items()}
+            otc_made = bool(iu["otc"])
     min_train, min_test = int(os.environ.get("MIN_TRADES_TRAIN", "15")), int(os.environ.get("MIN_TRADES_TEST", "15"))
     min_exp, min_win = float(os.environ.get("MIN_EXP", "0.002")), float(os.environ.get("MIN_WIN", "0.33"))
     rows = []
@@ -156,7 +167,7 @@ def optimize():
              f"訓練 {d0:%Y/%m/%d}–{d1:%Y/%m/%d}｜驗證 {d1:%Y/%m/%d}–{d2:%Y/%m/%d}",
              f"收盤買、隔天賣；已扣成本 {COST:.2%}／筆（手續費＋證交稅 0.3%）；每天最多 {MAX_PER_DAY} 檔",
              f"門檻：訓練 ≥{min_train} 筆、驗證 ≥{min_test} 筆；兩段每筆都要賺 ≥{min_exp:.1%}、勝率都要 ≥{min_win:.0%}",
-             f"大盤條件：上市看加權、上櫃看櫃買（上櫃 {len(otc_codes)} 檔｜櫃買指數 {'有' if iu.get('otc') else '缺，改看加權'}）",
+             f"大盤條件：上市看加權、上櫃看櫃買（上櫃 {len(otc_codes)} 檔｜櫃買指數 {'用上櫃股合成' if otc_made else ('有' if iu.get('otc') else '缺，改看加權')}）",
              f"訓練期過關 {len(ok)} 組", ""]
     shown, seen = [], set()
     for r in (ok or sorted(rows, key=lambda r: -r["train"]["exp"])):

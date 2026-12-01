@@ -708,6 +708,31 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
     return None
 
 
+def otc_proxy(day_bars: dict, prev_close: dict, otc_codes: set, min_n: int = 5) -> dict:
+    """Yahoo 沒有櫃買指數 5 分 K 時，用股票池裡的上櫃股合成：各檔相對昨收漲跌，依成交值加權平均。
+    day_bars：{代號: prepare 後的陣列}；回傳 {(時,分): 漲跌幅}，上櫃股太少就回傳空的。"""
+    rows = []
+    for code, arr in day_bars.items():
+        pc = prev_close.get(code)
+        if code not in otc_codes or not pc:
+            continue
+        t, c, v = arr[0], arr[4], arr[5]
+        w = float(np.sum(c * v))
+        if w <= 0:
+            continue
+        rows.append((dict(zip(t, c / pc - 1)), w))
+    if len(rows) < min_n:
+        return {}
+    keys = sorted(set().union(*(r[0].keys() for r in rows)))
+    out = {}
+    for k in keys:
+        num = sum(w * r[k] for r, w in rows if k in r)
+        den = sum(w for r, w in rows if k in r)
+        if den > 0:
+            out[k] = float(num / den)
+    return out
+
+
 def backtest(strategy, prm, prepared, ctx, closes, days, hot=None, index=None, sector_codes=None, us=None, asia=None,
              otc_index=None, otc_codes=None):
     """股票池 = 族群股 ＋ 前一天成交值前 N 大（和盤中一致）。"""
@@ -840,6 +865,20 @@ def optimize():
         closes.setdefault(d, {})
         for c, v in row.items():
             closes[d].setdefault(c, v)
+    otc_src = "有" if otc_index else "缺（上櫃也看加權）"
+    if otc_codes:  # Yahoo 缺的日子，用上櫃股合成
+        ctx_days = sorted(set(ctx) | set(closes))
+        made = 0
+        for d in prepared:
+            if d in otc_index:
+                continue
+            prev = max((x for x in ctx_days if x < d), default=None)
+            px = otc_proxy(prepared[d], closes.get(prev, {}), otc_codes) if prev else {}
+            if px:
+                otc_index[d] = index_states(px)
+                made += 1
+        if made:
+            otc_src = f"用上櫃股成交值加權合成（{made} 天）" if made == len(otc_index) else f"有（{made} 天用上櫃股合成）"
     days = sorted(prepared)
     split = len(days) * 2 // 3
     train, test = days[:split], days[split:]
@@ -848,7 +887,7 @@ def optimize():
     min_exp = float(os.environ.get("MIN_EXP", "0.002"))  # 每筆至少賺 0.2%（扣成本後），留給實際下單的滑價  # 勝率低於 33% 直接淘汰（訓練、驗證都要過）
     lines = [f"⚡ 當沖策略篩選（Yahoo 5 分 K，{days[0]:%m/%d}–{days[-1]:%m/%d} 共 {len(days)} 天）",
              f"訓練 {train[0]:%m/%d}–{train[-1]:%m/%d}｜驗證 {test[0]:%m/%d}–{test[-1]:%m/%d}",
-             f"股票池：族群股＋每天成交值前 {TOP_N} 大｜加權指數 {'有' if index else '缺'}｜櫃買指數 {'有' if otc_index else '缺（上櫃也看加權）'}（上櫃 {len(otc_codes)} 檔）｜費半 {'有' if us else '缺'}｜即時國際盤 {'有' if asia else '缺'}",
+             f"股票池：族群股＋每天成交值前 {TOP_N} 大｜加權指數 {'有' if index else '缺'}｜櫃買指數 {otc_src}（上櫃 {len(otc_codes)} 檔）｜費半 {'有' if us else '缺'}｜即時國際盤 {'有' if asia else '缺'}",
              f"已扣成本 {COST:.2%}／筆（手續費＋當沖稅 0.15%）；13:15 強制平倉",
              f"門檻：訓練 ≥{min_train} 筆、驗證 ≥{min_test} 筆；兩段每筆都要賺 ≥{min_exp:.1%}（留給滑價）、勝率都要 ≥{min_win:.0%}"]
     chosen, all_res = {}, []
@@ -963,6 +1002,11 @@ def replay(day_str: str | None = None):
     us, asia = fetch_us("^SOX"), fetch_index(tuple(GLOBAL_LIVE))
     ctx, closes = daily_context(sectors)
     pc = {**hot_closes.get(prev, {}), **closes.get(prev, {})}
+    otc_made = False
+    if not otc_ix and otc_codes:  # Yahoo 沒有櫃買指數：用上櫃股合成
+        px = otc_proxy(prepared, pc, otc_codes)
+        if px:
+            otc_ix, otc_made = index_states(px), True
     tags = ctx.get(prev, {})
     names = {}
     try:
@@ -981,7 +1025,7 @@ def replay(day_str: str | None = None):
     ox_close = otc_ix[max(otc_ix)][0] if otc_ix else None
     lines = [f"🔁 策略回放 {day:%m/%d}（用當天 5 分 K 重跑，跟盤中邏輯相同）",
              (f"加權指數收盤 {ix_close:+.2%}" if ix_close is not None else "加權指數：缺")
-             + (f"｜櫃買指數收盤 {ox_close:+.2%}" if ox_close is not None else "｜櫃買指數：缺"),
+             + (f"｜櫃買指數收盤 {ox_close:+.2%}{'（上櫃股合成）' if otc_made else ''}" if ox_close is not None else "｜櫃買指數：缺"),
              f"股票池 {len(prepared)} 檔｜已扣成本 {COST:.2%}／筆｜拉回做多每筆 {SIZE.get('DIP', BASE_SIZE) // 10000} 萬、其他 {BASE_SIZE // 10000} 萬試算", ""]
     for title, strat, prm in runs:
         trades = []
