@@ -5,6 +5,7 @@ on:
   push:
     paths:
       - "daytrade.py"
+      - "overnight.py"
       - "sectors.yaml"
       - ".github/workflows/daytrade-optimize.yml"
   schedule:
@@ -33,17 +34,28 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.ARB_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.ARB_CHAT_ID }}
         run: python daytrade.py optimize
+      - name: 隔日沖策略篩選
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.ARB_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.ARB_CHAT_ID }}
+          FEE_DISCOUNT: "0.2"
+        run: python overnight.py optimize
       - name: 儲存選出的策略和 5 分 K 資料
         if: always()
         run: |
           mkdir -p /tmp/keep/data5m
           [ -f daytrade_params.json ] && cp daytrade_params.json /tmp/keep/
+          [ -f overnight_params.json ] && cp overnight_params.json /tmp/keep/ || touch /tmp/keep/no_overnight
           [ -d data5m ] && cp data5m/*.csv.gz /tmp/keep/data5m/ 2>/dev/null || true
           git config user.name "etf-alert-bot"
           git config user.email "etf-alert-bot@users.noreply.github.com"
           git fetch -q origin main
           git reset -q --hard origin/main
           [ -f /tmp/keep/daytrade_params.json ] && cp /tmp/keep/daytrade_params.json .
+          [ -f /tmp/keep/overnight_params.json ] && cp /tmp/keep/overnight_params.json .
+          [ -f /tmp/keep/no_overnight ] && [ -f overnight_params.json ] && git rm -q overnight_params.json
+          [ -f overnight_params.json ] && git add overnight_params.json
           mkdir -p data5m && cp /tmp/keep/data5m/* data5m/ 2>/dev/null || true
           git add -A data5m
           [ -f daytrade_params.json ] && git add daytrade_params.json

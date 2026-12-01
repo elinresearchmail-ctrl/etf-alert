@@ -2,7 +2,7 @@ name: 當沖盤中訊號
 
 on:
   schedule:
-    # GitHub 排程常延遲 30–80 分鐘，所以 07:41 起多排幾次；第一個開始的會一路盯到 13:15，其他的排隊後自動結束
+    # GitHub 排程常延遲 30–80 分鐘，所以 07:41 起多排幾次；第一個開始的會一路盯到 13:15（有隔日沖就到 13:20），其他的排隊後自動結束
     - cron: "41 23 * * 0-4"
     - cron: "3 0 * * 1-5"
     - cron: "19 0 * * 1-5"
@@ -51,20 +51,23 @@ jobs:
         with:
           path: daytrade_state.json
           key: dt-state-${{ steps.day.outputs.d }}-${{ github.run_id }}
-      - name: 儲存當沖實測紀錄
+      - name: 儲存當沖／隔日沖實測紀錄
         if: always()
         run: |
-          [ -f journal/daytrade.csv ] || exit 0
-          cp journal/daytrade.csv /tmp/dt.csv
+          mkdir -p /tmp/j
+          for f in daytrade.csv overnight.csv overnight_book.json; do
+            [ -f journal/$f ] && cp journal/$f /tmp/j/
+          done
+          ls /tmp/j | grep -q . || exit 0
           git config user.name "etf-alert-bot"
           git config user.email "etf-alert-bot@users.noreply.github.com"
           for n in 1 2 3; do
             git fetch -q origin main
             git reset -q --hard origin/main
-            mkdir -p journal && cp /tmp/dt.csv journal/daytrade.csv
-            git add journal/daytrade.csv
+            mkdir -p journal && cp /tmp/j/* journal/
+            git add journal
             git diff --cached --quiet && break
-            git commit -q -m "update daytrade journal"
+            git commit -q -m "update daytrade / overnight journal"
             git push -q origin HEAD:main && break
             sleep 5
           done
