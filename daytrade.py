@@ -145,13 +145,23 @@ OTC_INDEX = "^TWOII"                      # 櫃買指數：上櫃股票看它，
 
 
 def otc_set(codes) -> set:
-    """哪些是上櫃股票（不在證交所上市公司清單裡的就當上櫃）。抓不到清單就回傳空集合＝全部看加權。"""
+    """哪些是上櫃股票。優先用櫃買中心的上櫃行情清單（直接認得出來）；
+    抓不到才用「不在上市公司清單裡」推斷，但 00 開頭（ETF）一律當上市，避免上市 ETF 被誤判成上櫃。
+    兩個都抓不到就回傳空集合＝全部看加權。"""
+    try:
+        rows = S._get_json("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes")
+        otc = {str(r.get("SecuritiesCompanyCode") or r.get("Code") or r.get("代號") or "").strip() for r in rows}
+        otc.discard("")
+        if len(otc) > 300:
+            return {c for c in codes if c in otc}
+    except Exception as e:  # noqa: BLE001
+        print("上櫃清單抓取失敗，改用上市清單推斷：", e)
     try:
         listed = {str(r.get("公司代號", "")).strip() for r in S._get_json("https://openapi.twse.com.tw/v1/opendata/t187ap03_L")}
     except Exception as e:  # noqa: BLE001
         print("上市公司清單抓取失敗，全部看加權指數：", e)
         return set()
-    return {c for c in codes if c not in listed} if len(listed) > 500 else set()
+    return {c for c in codes if c not in listed and not c.startswith("00")} if len(listed) > 500 else set()
 
 
 def load_stored(syms: list[str] | tuple) -> dict[str, pd.DataFrame]:
@@ -903,8 +913,9 @@ def optimize():
         ok = [r for r in rows if r["train"]["n"] >= min_train and r["train"]["exp"] >= min_exp and r["train"]["win"] >= min_win]
         # 勝率高的優先；成績一樣時，選條件比較少的（越簡單越不容易是湊出來的）
         simple = lambda prm: sum(prm.get(k) is not None for k in ("mkt", "ext", "kbar"))  # noqa: E731
-        # 勝率差 5 個百分點以內算差不多，改比每筆賺多少；再一樣就選條件少的
-        ok.sort(key=lambda r: (-int(r["train"]["win"] * 20), -round(r["train"]["exp"], 4), simple(r["prm"])))
+        # 勝率分 10 個百分點一級（60–70% 算同一級），同級比每筆賺多少；再一樣就選條件少的
+        # （原本 5% 一級，65% 和 67% 會被切成不同級，選到每筆只賺 0.21% 的那組）
+        ok.sort(key=lambda r: (-int(r["train"]["win"] * 10 + 1e-9), -round(r["train"]["exp"], 4), simple(r["prm"])))
         best = next((r for r in ok if r["test"]["n"] >= min_test and r["test"]["exp"] >= min_exp
                      and r["test"]["win"] >= min_win), None)
         lines += ["", f"【{NAMES[strat]}】{len(rows)} 組，訓練期過關 {len(ok)} 組"]
