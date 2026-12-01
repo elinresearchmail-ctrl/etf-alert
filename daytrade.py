@@ -1141,6 +1141,7 @@ class Live:
         self.st: dict[str, dict] = {}     # 每檔的盤中狀態
         self.pos: dict[tuple, dict] = {}  # (策略, 代號) → 部位
         self.done: set = set()           # 今天已經做過的 (策略, 代號)
+        self.swing_sent = False          # 今天 08:50 波段多方提醒發過了沒
         self.hot: set = set()            # 前一天成交值前 N 大
         self.mret = None                 # 這一檔看的大盤狀態（上市＝加權、上櫃＝櫃買）
         self.mret_tse = None             # 加權指數狀態
@@ -1331,7 +1332,7 @@ class Live:
         send("\n".join(msg))
 
     def save(self, status_sent: bool):
-        data = {"date": datetime.now(TPE).strftime("%Y%m%d"), "status_sent": status_sent,
+        data = {"date": datetime.now(TPE).strftime("%Y%m%d"), "status_sent": status_sent, "swing_sent": self.swing_sent,
                 "done": ["|".join(k) for k in self.done],
                 "pos": {"|".join(k): v for k, v in self.pos.items()}}
         STATE_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -1344,6 +1345,7 @@ class Live:
             return False
         if d.get("date") != datetime.now(TPE).strftime("%Y%m%d"):
             return False
+        self.swing_sent = bool(d.get("swing_sent"))
         self.done = {tuple(k.split("|")) for k in d.get("done", [])}
         self.pos = {tuple(k.split("|")): v for k, v in d.get("pos", {}).items()}
         print(f"接續今天狀態：已出過 {len(self.done)} 個訊號，持倉 {len(self.pos)} 筆")
@@ -1398,6 +1400,89 @@ class Live:
                 del self.pos[key]
 
 
+SWING_AT, SWING_UNTIL = (8, 50), (9, 30)  # 波段多方開盤前提醒：08:50 發，09:30 以後才啟動就不發了
+
+
+def swing_morning_msg() -> str:
+    """昨天收盤的波段做多訊號（今天開盤進場）＋今天開盤要出場的部位，開盤前再提醒一次。"""
+    import re
+    import paper
+    S.load_best_params()
+    book = paper._load_book()
+    names = {}
+    try:
+        for line in (S.ROOT / "sectors.yaml").read_text(encoding="utf-8").splitlines():
+            m = re.match(r"\s*-\s*(\w+)\s*#\s*(.+)", line)
+            if m:
+                names[m.group(1)] = m.group(2).strip()
+    except Exception:  # noqa: BLE001
+        pass
+    longs = [x for x in book.get("pending", []) if x.get("mode") in S.LONG_MODES]
+    exits = [x for x in book.get("open", []) if x.get("exit_why") and x.get("mode") in S.LONG_MODES]
+    codes = sorted({c for x in longs for c in x.get("long", [])} | {c for x in exits for c in x.get("long", {})})
+    q = {}
+    if codes:
+        try:
+            q = mis_quotes(codes)
+        except Exception as e:  # noqa: BLE001
+            print("開盤前報價抓取失敗：", e)
+    nm = lambda c: f"{c} {names.get(c) or (q.get(c) or {}).get('name', '')}".strip()  # noqa: E731
+    last = book.get("last")
+    lines = [f"🧭 波段多方｜開盤前提醒（{last[5:].replace('-', '/') if last else '?'} 收盤訊號，今天開盤進場）"]
+    if last and last < str(max((d for d in [datetime.now(TPE).date() - timedelta(days=k) for k in range(1, 8)]
+                                if S.is_trading_day(datetime.combine(d, datetime.min.time(), TPE))), default=last)):
+        lines.append("⚠️ 前一個交易日的波段掃描沒有更新，以下可能不是最新訊號")
+    if not longs:
+        lines.append("今天沒有波段做多訊號")
+    for x in longs:
+        mode = "🚀 族群做多" if x["mode"] == "多頭" else "🔁 強勢股拉回"
+        lines.append(f"{mode}｜{x['sector']}")
+        for c in x.get("long", []):
+            prev = (q.get(c) or {}).get("prev")
+            up = limit_prices(prev)[0] if prev else None
+            stop = f"停損約 {to_tick(prev * (1 - x['stop']), True):g}（-{x['stop']:.1%}，實際以開盤成交價算）" if prev \
+                else f"停損 -{x['stop']:.1%}（以開盤成交價算）"
+            if x["mode"] == "多頭":
+                tail = f"或跌破{S.PARAMS['LONG_EXIT_MA'][2:]}日線出場"
+            else:
+                pe = S.PARAMS.get("PULL_EXIT", "high")
+                tail = ((f"回到前高 {to_tick(x['target'], False):g} 停利，" if x.get("target") else "") + "跌破月線出場"
+                        if pe == "high" else f"跌破{pe[2:]}日線出場")
+            size = (x.get("size") or {}).get("long", {}).get(c)
+            lines.append(f"  多 {nm(c)}" + (f"｜昨收 {prev:g}" if prev else "")
+                         + (f"｜部位約總資金 {size:.0%}" if size else ""))
+            lines.append(f"  {stop}｜{tail}")
+            if up:
+                lines.append(f"  開盤漲停（{up:g}）買不到就不追")
+    if exits:
+        lines += ["", "📤 今天開盤要出場"]
+        for x in exits:
+            for c in x.get("long", {}):
+                lines.append(f"  賣 {nm(c)}｜原因：{x['exit_why']}")
+    lines.append("僅為策略規則的機械式篩選，不構成投資建議")
+    return "\n".join(lines)
+
+
+def swing_morning(bot, status_sent: bool, wait: bool = False):
+    """08:50 發一次（重啟不重發）。wait=True：還沒到 08:50 就等。"""
+    if bot.swing_sent:
+        return
+    now = datetime.now(TPE)
+    if (now.hour, now.minute) >= SWING_UNTIL:
+        return
+    if (now.hour, now.minute) < SWING_AT:
+        if not wait:
+            return
+        target = now.replace(hour=SWING_AT[0], minute=SWING_AT[1], second=0, microsecond=0)
+        time.sleep(max(0.0, (target - now).total_seconds()))
+    try:
+        S.send_telegram(swing_morning_msg())
+    except Exception as e:  # noqa: BLE001
+        print("波段開盤前提醒失敗：", repr(e))
+    bot.swing_sent = True
+    bot.save(status_sent)
+
+
 def live():
     if not S.is_trading_day(datetime.now(TPE)):
         print("今天休市，不執行")
@@ -1423,6 +1508,7 @@ def live():
     if not enabled and not on_p and not on_pending:
         print("沒有任何當沖／隔日沖策略通過篩選，今天不發訊號")
         status("⚡ 今日當沖：沒有策略通過篩選，今天不發當沖訊號（ETF 折溢價、波段照常）")
+        swing_morning(bot0, status_sent, wait=True)
         return
     sectors = S.load_sectors()
     S.load_best_params()
@@ -1459,6 +1545,8 @@ def live():
 
     while True:
         now = datetime.now(TPE)
+        if not bot.swing_sent and (now.hour, now.minute) >= SWING_AT:
+            swing_morning(bot, status_sent)
         if (now.hour, now.minute) < (9, 0):
             time.sleep(20)
             continue
