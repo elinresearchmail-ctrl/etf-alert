@@ -137,7 +137,18 @@ TOP_N = int(os.environ.get("DT_TOP_N", "100"))   # 每天成交值前 N 大納�
 # ---------------------------------------------------------------- 資料
 DATA5 = S.ROOT / "data5m"                       # 自己累積的 5 分 K（每天一個檔，Yahoo 只給最近 60 天）
 MAX_DAYS = int(os.environ.get("DT_MAX_DAYS", "250"))  # 回測最多用多少天（太多會跑很久）
-INDEX_SYMS = ("^TWII", "NQ=F", "^N225", "^KS11")
+INDEX_SYMS = ("^TWII", "^TWOII", "NQ=F", "^N225", "^KS11")
+OTC_INDEX = "^TWOII"                      # 櫃買指數：上櫃股票看它，上市股票看加權
+
+
+def otc_set(codes) -> set:
+    """哪些是上櫃股票（不在證交所上市公司清單裡的就當上櫃）。抓不到清單就回傳空集合＝全部看加權。"""
+    try:
+        listed = {str(r.get("公司代號", "")).strip() for r in S._get_json("https://openapi.twse.com.tw/v1/opendata/t187ap03_L")}
+    except Exception as e:  # noqa: BLE001
+        print("上市公司清單抓取失敗，全部看加權指數：", e)
+        return set()
+    return {c for c in codes if c not in listed} if len(listed) > 500 else set()
 
 
 def load_stored(syms: list[str] | tuple) -> dict[str, pd.DataFrame]:
@@ -683,7 +694,8 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
     return None
 
 
-def backtest(strategy, prm, prepared, ctx, closes, days, hot=None, index=None, sector_codes=None, us=None, asia=None):
+def backtest(strategy, prm, prepared, ctx, closes, days, hot=None, index=None, sector_codes=None, us=None, asia=None,
+             otc_index=None, otc_codes=None):
     """股票池 = 族群股 ＋ 前一天成交值前 N 大（和盤中一致）。"""
     res = []
     hot, index, sector_codes, us, asia = hot or {}, index or {}, sector_codes or set(), us or {}, asia or {}
@@ -696,7 +708,8 @@ def backtest(strategy, prm, prepared, ctx, closes, days, hot=None, index=None, s
         for code, arr in prepared[d].items():
             if code not in sector_codes and code not in hset:
                 continue
-            r = simulate_day(strategy, prm, arr, pc.get(code), tags.get(code), index.get(d), code in hset,
+            ix = (otc_index or {}).get(d) if otc_codes and code in otc_codes else None  # 上櫃看櫃買指數
+            r = simulate_day(strategy, prm, arr, pc.get(code), tags.get(code), ix or index.get(d), code in hset,
                              us.get(d), asia.get(d))
             if r:
                 res.append({"date": d, "code": code, "side": r[0], "ret": r[1]})
@@ -786,6 +799,8 @@ def optimize():
         return
     prepared = prepare(data)
     index = {d: index_states(x) for d, x in fetch_index().items()}
+    otc_index = {d: index_states(x) for d, x in fetch_index((OTC_INDEX,)).items()}
+    otc_codes = otc_set(codes)
     us = fetch_us("^SOX")
     asia = fetch_index(tuple(GLOBAL_LIVE))
     ctx, closes = daily_context(sectors)
@@ -796,12 +811,12 @@ def optimize():
     days = sorted(prepared)
     split = len(days) * 2 // 3
     train, test = days[:split], days[split:]
-    min_train, min_test = int(os.environ.get("MIN_TRADES_TRAIN", "15")), int(os.environ.get("MIN_TRADES_TEST", "10"))
+    min_train, min_test = int(os.environ.get("MIN_TRADES_TRAIN", "15")), int(os.environ.get("MIN_TRADES_TEST", "15"))
     min_win = float(os.environ.get("MIN_WIN", "0.33"))
     min_exp = float(os.environ.get("MIN_EXP", "0.002"))  # 每筆至少賺 0.2%（扣成本後），留給實際下單的滑價  # 勝率低於 33% 直接淘汰（訓練、驗證都要過）
     lines = [f"⚡ 當沖策略篩選（Yahoo 5 分 K，{days[0]:%m/%d}–{days[-1]:%m/%d} 共 {len(days)} 天）",
              f"訓練 {train[0]:%m/%d}–{train[-1]:%m/%d}｜驗證 {test[0]:%m/%d}–{test[-1]:%m/%d}",
-             f"股票池：族群股＋每天成交值前 {TOP_N} 大｜加權指數 {'有' if index else '缺'}｜費半 {'有' if us else '缺'}｜即時國際盤 {'有' if asia else '缺'}",
+             f"股票池：族群股＋每天成交值前 {TOP_N} 大｜加權指數 {'有' if index else '缺'}｜櫃買指數 {'有' if otc_index else '缺（上櫃也看加權）'}（上櫃 {len(otc_codes)} 檔）｜費半 {'有' if us else '缺'}｜即時國際盤 {'有' if asia else '缺'}",
              f"已扣成本 {COST:.2%}／筆（手續費＋當沖稅 0.15%）；13:15 強制平倉",
              f"門檻：訓練 ≥{min_train} 筆、驗證 ≥{min_test} 筆；兩段每筆都要賺 ≥{min_exp:.1%}（留給滑價）、勝率都要 ≥{min_win:.0%}"]
     chosen, all_res = {}, []
@@ -809,8 +824,8 @@ def optimize():
         rows = []
         for combo in itertools.product(*grid.values()):
             prm = dict(zip(grid, combo))
-            tr = stats(backtest(strat, prm, prepared, ctx, closes, train, hot, index, sector_codes, us, asia))
-            te = stats(backtest(strat, prm, prepared, ctx, closes, test, hot, index, sector_codes, us, asia))
+            tr = stats(backtest(strat, prm, prepared, ctx, closes, train, hot, index, sector_codes, us, asia, otc_index, otc_codes))
+            te = stats(backtest(strat, prm, prepared, ctx, closes, test, hot, index, sector_codes, us, asia, otc_index, otc_codes))
             rows.append({"strategy": strat, "prm": prm, "train": tr, "test": te})
             print(f"[{strat}] {label(strat, prm)}  訓練 {fmt(tr)}  驗證 {fmt(te)}", flush=True)
         all_res += rows
@@ -904,6 +919,8 @@ def replay(day_str: str | None = None):
         S.send_telegram(f"🔁 回放 {day}：抓不到這天的 5 分 K", only_owner=True)
         return
     index = {d: index_states(x) for d, x in fetch_index().items()}
+    otc_ix = {d: index_states(x) for d, x in fetch_index((OTC_INDEX,)).items()}.get(day, {})
+    otc_codes = otc_set(list(prepared))
     us, asia = fetch_us("^SOX"), fetch_index(tuple(GLOBAL_LIVE))
     ctx, closes = daily_context(sectors)
     pc = {**hot_closes.get(prev, {}), **closes.get(prev, {})}
@@ -925,7 +942,8 @@ def replay(day_str: str | None = None):
             if code not in sector_codes and code not in hset:
                 continue
             det = {}
-            r = simulate_day(strat, prm, arr, pc.get(code), tags.get(code), ix, code in hset,
+            r = simulate_day(strat, prm, arr, pc.get(code), tags.get(code), (otc_ix if code in otc_codes and otc_ix else ix),
+                             code in hset,
                              us.get(day), asia.get(day), detail=det)
             if r:
                 trades.append((det["t_in"], code, r[1], det))
@@ -982,7 +1000,7 @@ def mis_quotes(codes: list[str]) -> dict[str, dict]:
                 continue
             out[c] = {"name": m.get("n", ""), "price": z, "open": pos(_num(m.get("o"))), "high": pos(_num(m.get("h"))),
                       "low": pos(_num(m.get("l"))), "prev": pos(_num(m.get("y"))), "vol": _num(m.get("v")) or 0,
-                      "date": m.get("d"), "time": m.get("t")}
+                      "date": m.get("d"), "time": m.get("t"), "ex": m.get("ex")}
         time.sleep(1)
     return out
 
@@ -1032,7 +1050,10 @@ class Live:
         self.pos: dict[tuple, dict] = {}  # (策略, 代號) → 部位
         self.done: set = set()           # 今天已經做過的 (策略, 代號)
         self.hot: set = set()            # 前一天成交值前 N 大
-        self.mret = None                 # 加權指數狀態 (漲跌幅, 15 分變動, 距高, 距低)
+        self.mret = None                 # 這一檔看的大盤狀態（上市＝加權、上櫃＝櫃買）
+        self.mret_tse = None             # 加權指數狀態
+        self.mret_otc = None             # 櫃買指數狀態
+        self.ix_series_otc: dict = {}
         self.ix_series: dict = {}        # {(時, 分): 加權指數漲跌幅}
         self._cur = None                 # 正在判斷的那一檔（K 線確認用）
         self.us = None                   # 前一晚費半漲跌
@@ -1050,6 +1071,7 @@ class Live:
                 s["cv"] += dv
             s["last_vol"] = x["vol"]
             s["price"] = x["price"]
+            s["ex"] = x.get("ex") or s.get("ex")
             for k in ("open", "high", "low", "prev"):  # 這次沒給（0／空白）就沿用上一次的值
                 if x.get(k):
                     s[k] = x[k]
@@ -1088,6 +1110,7 @@ class Live:
                 continue
             s["new_bar"] = False
             self._cur = s
+            self.mret = self.mret_otc if s.get("ex") == "otc" and self.mret_otc is not None else self.mret_tse
             bar = s["bars"][-1]
             name = f"{c} {s['name']}"
             # ---- ORB
@@ -1332,13 +1355,15 @@ def live():
                 a, _ = global_now()
                 bot.asia = a if a is not None else bot.asia
                 asia_at = time.time()
-            q = mis_quotes(codes + ["t00"])
+            q = mis_quotes(codes + ["t00", "o00"])
             ix = q.pop("t00", None)  # 加權指數
+            ox = q.pop("o00", None)  # 櫃買指數
             if ix and ix.get("price") and ix.get("prev"):
-                r = ix["price"] / ix["prev"] - 1
-                mins = now.hour * 60 + now.minute
-                bot.ix_series[(now.hour, now.minute)] = r  # 每分鐘留最後一筆，跟回測用同一套算法
-                bot.mret = index_states(bot.ix_series)[(now.hour, now.minute)]
+                bot.ix_series[(now.hour, now.minute)] = ix["price"] / ix["prev"] - 1  # 每分鐘留最後一筆，跟回測同一套算法
+                bot.mret_tse = bot.mret = index_states(bot.ix_series)[(now.hour, now.minute)]
+            if ox and ox.get("price") and ox.get("prev"):
+                bot.ix_series_otc[(now.hour, now.minute)] = ox["price"] / ox["prev"] - 1
+                bot.mret_otc = index_states(bot.ix_series_otc)[(now.hour, now.minute)]
             if q and next(iter(q.values())).get("date") not in (None, today.strftime("%Y%m%d")):
                 print("即時報價不是今天的（休市？），結束")
                 S.send_telegram("⚡ 今天盤中沒有即時報價（臨時休市／颱風假？），當沖停止盯盤", only_owner=True)
@@ -1364,7 +1389,7 @@ def live():
                 while (datetime.now(TPE).hour, datetime.now(TPE).minute) < (13, 20):
                     time.sleep(20)
                 try:
-                    ON.live_pick(mis_quotes, bot.mret, sent)
+                    ON.live_pick(mis_quotes, bot.mret_tse, sent, bot.mret_otc)
                 except Exception as e:  # noqa: BLE001
                     print("隔日沖挑股失敗：", repr(e))
             print("收工")

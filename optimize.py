@@ -22,7 +22,8 @@ import backtest as B
 import sector_strategy as S
 
 MIN_TRADES_TRAIN = int(os.environ.get("MIN_TRADES_TRAIN", "15"))
-MIN_TRADES_TEST = int(os.environ.get("MIN_TRADES_TEST", "5"))
+MIN_TRADES_TEST = int(os.environ.get("MIN_TRADES_TEST", "15"))
+MIN_EXP = float(os.environ.get("MIN_EXP", "0.002"))  # 每筆扣成本後至少賺 0.2%（留給滑價），訓練、驗證都要
 MIN_WIN = float(os.environ.get("MIN_WIN", "0.33"))  # 勝率低於 33% 的組合直接淘汰（訓練、驗證都要過）
 
 LONG_GRID = {
@@ -135,11 +136,11 @@ def main():
         return res
 
     def pick(res):
-        ok = [r for r in res if r["train"]["n"] >= MIN_TRADES_TRAIN and r["train"]["exp"] > 0
+        ok = [r for r in res if r["train"]["n"] >= MIN_TRADES_TRAIN and r["train"]["exp"] >= MIN_EXP
               and r["train"]["win"] >= MIN_WIN]
         simple = lambda v: sum(bool(v.get(k)) for k in ("MA_ALIGN", "MA_ALIGN_SHORT", "PULL_ALIGN"))  # noqa: E731
         ok.sort(key=lambda r: (-int(r["train"]["win"] * 20), -round(r["train"]["exp"], 4), simple(r["v"])))  # 勝率差 5% 內比報酬
-        chosen = next((r for r in ok if r["test"]["n"] >= MIN_TRADES_TEST and r["test"]["exp"] > 0
+        chosen = next((r for r in ok if r["test"]["n"] >= MIN_TRADES_TEST and r["test"]["exp"] >= MIN_EXP
                        and r["test"]["win"] >= MIN_WIN), None)
         return ok, chosen
 
@@ -148,7 +149,7 @@ def main():
     total = len(results)
     lines = [f"🧪 多空策略篩選（{total} 種組合）",
              f"訓練期 {dates[61]:%Y/%m/%d}–{dates[split - 1]:%Y/%m/%d}｜驗證期 {dates[split]:%Y/%m/%d}–{dates[-1]:%Y/%m/%d}",
-             f"門檻：訓練期至少 {MIN_TRADES_TRAIN} 筆、平均每筆要賺；驗證期至少 {MIN_TRADES_TEST} 筆、也要賺",
+             f"門檻：訓練期至少 {MIN_TRADES_TRAIN} 筆、驗證期至少 {MIN_TRADES_TEST} 筆；兩段每筆都要賺 ≥{MIN_EXP:.1%}（留給滑價）",
              f"勝率門檻：訓練期、驗證期勝率都要 ≥{MIN_WIN:.0%}，低於的組合直接淘汰",
              "已模擬：開盤漲停買不到、平盤下不得放空、跌停賣不掉"]
     final = {}
@@ -167,11 +168,12 @@ def main():
             if len(shown) >= 5:
                 break
         for r in shown:
-            good = r["test"]["n"] >= MIN_TRADES_TEST and r["test"]["exp"] > 0 and r["test"]["win"] >= MIN_WIN
+            good = r["test"]["n"] >= MIN_TRADES_TEST and r["test"]["exp"] >= MIN_EXP and r["test"]["win"] >= MIN_WIN
             lines += [f"{'✅' if good else '❌'} {label(r['v'])}",
                       f"   訓練 {fmt(r['train'])}", f"   驗證 {fmt(r['test'])}｜最大回撤 {r['test']['dd']:.1%}"]
         if chosen:
             lines += [f"🏆 {side}採用：{label(chosen['v'])}",
+                      f"   訓練期 {fmt(chosen['train'])}",
                       f"   驗證期 {fmt(chosen['test'])}，損益 {chosen['test']['pnl']:+,.0f} 元"]
             chosen_any[side] = chosen
             final.update({k: v for k, v in chosen["v"].items() if k != "MODES"})

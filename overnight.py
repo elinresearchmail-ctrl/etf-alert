@@ -42,7 +42,7 @@ GRID = {"up": [0.04, 0.06, 0.08], "near": [0.10, 0.25], "vol": [1.5, 2.0],
 def label(p: dict) -> str:
     return (f"漲≥{p['up']:.0%}｜收在高檔（離高點≤{p['near']:.0%}）｜量≥{p['vol']}倍"
             f"｜{'漲停鎖死不買' if p['limit'] == 'exclude' else '漲停也買'}"
-            f"｜{'大盤收紅才做' if p['mkt'] == 'up' else '不看大盤'}"
+            f"｜{'所屬大盤收紅才做' if p['mkt'] == 'up' else '不看大盤'}"
             f"｜{'隔天開盤賣' if p['exit'] == 'open' else '隔天收盤賣'}")
 
 
@@ -65,26 +65,29 @@ def features(hist: dict) -> dict:
     return out
 
 
-def picks_for_day(F: dict, i: int, p: dict, index_up: dict) -> list[tuple[str, float]]:
-    """第 i 天符合條件的股票（依成交值排序，最多 MAX_PER_DAY 檔）。回傳 [(代號, 成交值)]。"""
-    d = F["ret"].index[i]
-    if p["mkt"] == "up" and not index_up.get(d.date(), False):
-        return []
+def picks_for_day(F: dict, i: int, p: dict, index_up: dict, otc_codes: set | None = None) -> list[tuple[str, float]]:
+    """第 i 天符合條件的股票（依成交值排序，最多 MAX_PER_DAY 檔）。回傳 [(代號, 成交值)]。
+    index_up：{"tse": {日期: 加權收紅}, "otc": {日期: 櫃買收紅}}；上櫃股票看櫃買、上市看加權。"""
+    d = F["ret"].index[i].date()
     row = lambda k: F[k].iloc[i]  # noqa: E731
     ok = (row("ret") >= p["up"]) & (row("near") <= p["near"]) & (row("vr") >= p["vol"]) & (row("vrank") <= 150) \
         & (row("close") >= 10)
     if p["limit"] == "exclude":
         ok &= ~row("locked").fillna(False)
     codes = ok[ok.fillna(False)].index
-    vals = row("value")[codes].sort_values(ascending=False)
+    if p["mkt"] == "up":  # 各看各的大盤：上櫃看櫃買指數、上市看加權（櫃買缺資料就看加權）
+        tse, otc = index_up.get("tse", {}), index_up.get("otc", {})
+        codes = [c for c in codes
+                 if (otc.get(d, tse.get(d, False)) if otc_codes and c in otc_codes else tse.get(d, False))]
+    vals = row("value")[list(codes)].sort_values(ascending=False)
     return list(vals.items())[:MAX_PER_DAY]
 
 
-def backtest(F: dict, p: dict, idx_range, index_up: dict) -> list[float]:
+def backtest(F: dict, p: dict, idx_range, index_up: dict, otc_codes: set | None = None) -> list[float]:
     rets = []
     nxt = F["next_open"] if p["exit"] == "open" else F["next_close"]
     for i in idx_range:
-        for c, _ in picks_for_day(F, i, p, index_up):
+        for c, _ in picks_for_day(F, i, p, index_up, otc_codes):
             e, x = F["close"].iloc[i][c], nxt.iloc[i][c]
             if pd.notna(e) and pd.notna(x) and e > 0:
                 rets.append(x / e - 1 - COST)
@@ -105,16 +108,19 @@ def fmt(s):
 
 
 def index_up_days() -> dict:
+    """{"tse": {日期: 加權收紅}, "otc": {日期: 櫃買收紅}}"""
     import yfinance as yf
-    try:
-        d = yf.download("^TWII", period="3y", interval="1d", progress=False, auto_adjust=False)
-        c = d["Close"].squeeze() if "Close" in d else d.xs("Close", axis=1, level=0).squeeze()
-        c.index = pd.to_datetime(c.index).tz_localize(None).normalize()
-        r = c.pct_change()
-        return {k.date(): bool(v > 0) for k, v in r.dropna().items()}
-    except Exception as e:  # noqa: BLE001
-        print("加權指數抓取失敗：", e)
-        return {}
+    out = {}
+    for key, sym in (("tse", "^TWII"), ("otc", "^TWOII")):
+        try:
+            d = yf.download(sym, period="3y", interval="1d", progress=False, auto_adjust=False)
+            c = d["Close"].squeeze() if "Close" in d else d.xs("Close", axis=1, level=0).squeeze()
+            c.index = pd.to_datetime(c.index).tz_localize(None).normalize()
+            out[key] = {k.date(): bool(v > 0) for k, v in c.pct_change().dropna().items()}
+        except Exception as e:  # noqa: BLE001
+            print(sym, "抓取失敗：", e)
+            out[key] = {}
+    return out
 
 
 def optimize():
@@ -132,12 +138,14 @@ def optimize():
     split = int(n * 2 / 3)
     train, test = range(25, split), range(split, n)
     iu = index_up_days()
-    min_train, min_test = int(os.environ.get("MIN_TRADES_TRAIN", "15")), int(os.environ.get("MIN_TRADES_TEST", "10"))
+    otc_codes = D.otc_set(list(hist))
+    min_train, min_test = int(os.environ.get("MIN_TRADES_TRAIN", "15")), int(os.environ.get("MIN_TRADES_TEST", "15"))
     min_exp, min_win = float(os.environ.get("MIN_EXP", "0.002")), float(os.environ.get("MIN_WIN", "0.33"))
     rows = []
     for combo in itertools.product(*GRID.values()):
         p = dict(zip(GRID, combo))
-        rows.append({"p": p, "train": stats(backtest(F, p, train, iu)), "test": stats(backtest(F, p, test, iu))})
+        rows.append({"p": p, "train": stats(backtest(F, p, train, iu, otc_codes)),
+                     "test": stats(backtest(F, p, test, iu, otc_codes))})
     ok = [r for r in rows if r["train"]["n"] >= min_train and r["train"]["exp"] >= min_exp and r["train"]["win"] >= min_win]
     simple = lambda p: (p["mkt"] is not None) + (p["limit"] == "exclude")  # noqa: E731
     ok.sort(key=lambda r: (-int(r["train"]["win"] * 20), -round(r["train"]["exp"], 4), simple(r["p"])))  # 勝率差 5% 內比報酬
@@ -148,6 +156,7 @@ def optimize():
              f"訓練 {d0:%Y/%m/%d}–{d1:%Y/%m/%d}｜驗證 {d1:%Y/%m/%d}–{d2:%Y/%m/%d}",
              f"收盤買、隔天賣；已扣成本 {COST:.2%}／筆（手續費＋證交稅 0.3%）；每天最多 {MAX_PER_DAY} 檔",
              f"門檻：訓練 ≥{min_train} 筆、驗證 ≥{min_test} 筆；兩段每筆都要賺 ≥{min_exp:.1%}、勝率都要 ≥{min_win:.0%}",
+             f"大盤條件：上市看加權、上櫃看櫃買（上櫃 {len(otc_codes)} 檔｜櫃買指數 {'有' if iu.get('otc') else '缺，改看加權'}）",
              f"訓練期過關 {len(ok)} 組", ""]
     shown, seen = [], set()
     for r in (ok or sorted(rows, key=lambda r: -r["train"]["exp"])):
@@ -194,7 +203,7 @@ def _load_book() -> dict:
         return {}
 
 
-def live_pick(mis_quotes, mret, send) -> int:
+def live_pick(mis_quotes, mret, send, mret_otc=None) -> int:
     """13:20 用即時報價挑隔日沖候選，發通知並記下來（隔天開盤算成績）。回傳檔數。"""
     import daytrade as D
     p = load_params()
@@ -203,8 +212,10 @@ def live_pick(mis_quotes, mret, send) -> int:
     today = datetime.now(TPE).date()
     if _load_book().get("date") == str(today):
         return 0  # 今天已經發過
-    if p["mkt"] == "up" and not (mret and mret[0] > 0):
-        send("🌙 隔日沖：大盤今天沒收紅，今天不做")
+    tse_up = bool(mret and mret[0] > 0)
+    otc_up = bool(mret_otc[0] > 0) if mret_otc else tse_up
+    if p["mkt"] == "up" and not tse_up and not otc_up:
+        send("🌙 隔日沖：加權、櫃買今天都沒收紅，今天不做")
         BOOK.parent.mkdir(exist_ok=True)
         BOOK.write_text(json.dumps({"date": str(today), "picks": [], "params": p}, ensure_ascii=False), encoding="utf-8")
         return 0
@@ -229,6 +240,8 @@ def live_pick(mis_quotes, mret, send) -> int:
             continue
         if p["limit"] == "exclude" and locked:
             continue
+        if p["mkt"] == "up" and not (otc_up if x.get("ex") == "otc" else tse_up):
+            continue  # 所屬大盤沒收紅
         cand.append((price * x["vol"], c, x, ret, vr, locked))
     cand.sort(reverse=True)
     picks = cand[:MAX_PER_DAY]
