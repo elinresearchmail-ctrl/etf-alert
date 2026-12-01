@@ -168,7 +168,17 @@ def _read_csv(path) -> list[dict]:
     if not path.exists():
         return []
     with path.open(encoding="utf-8") as f:
-        return list(csv.DictReader(f))
+        rows = list(csv.DictReader(f))
+    # 排除報價異常的紀錄（例如出場價 0：盤中抓到空白報價誤判停損）
+    return [r for r in rows if not ("出場價" in r and "進場價" in r and _bad(r))]
+
+
+def _bad(r) -> bool:
+    try:
+        e, x = float(r["進場價"]), float(r["出場價"])
+    except (TypeError, ValueError):
+        return False  # 波段的進出場價是「代號@價格」格式，不檢查
+    return x <= 0 or e <= 0 or abs(x / e - 1) > 0.25
 
 
 def _stats(rets: list[float]) -> str:

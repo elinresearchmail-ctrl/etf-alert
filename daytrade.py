@@ -41,11 +41,11 @@ DAYTRADE_TAX = 0.0015
 COST = 2 * FEE + DAYTRADE_TAX          # 來回成本（佔成交金額）
 EXIT_HHMM = (13, 15)
 LAST_ENTRY = (13, 0)                    # 13:00 以後不再進新單（離平倉太近）                    # 強制平倉時間
-MAX_STOP = 0.045                        # 停損上限 4.5%
+MAX_STOP = float(os.environ.get("DT_MAX_STOP", "0.03"))  # 當沖停損上限 3%（離進場價最多 3%）
 
 
 def cap_stop(entry: float, stop: float, side: int) -> float:
-    """停損距離最多 4.5%。"""
+    """停損距離最多 3%。"""
     return max(stop, entry * (1 - MAX_STOP)) if side == 1 else min(stop, entry * (1 + MAX_STOP))
 PARAMS_FILE = S.ROOT / "daytrade_params.json"
 STATE_FILE = S.ROOT / "daytrade_state.json"
@@ -111,7 +111,7 @@ GRIDS = {
     "FADE": {"gap": [0.02, 0.03, 0.05], "trigger": ["gap", "rise"], "only_weak": [True, False],
              "start": ["09:05", "09:15"], "target": ["prevclose", "r2"], "mkt": [0.0], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
     "FADE2": {"gap": [0.02, 0.03, 0.05], "trigger": ["gap", "rise"], "only_weak": [True, False],
-              "start": ["09:05", "09:15"], "target": ["prevclose", "r2"], "mkt": ["crash"], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
+              "start": ["09:05", "09:15"], "target": ["prevclose", "r2"], "mkt": ["crash", "crash2", "bouncefail"], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
     "MOMO": {"start": ["09:15", "09:45"], "up": [0.02, 0.04], "mkt": [0.0, 0.005, "swing", "high"], "vol_mult": [1.0, 1.5],
              "exit": ["vwap", "trail1.5"], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
     # 紅盤拉回轉強做多：開高的強勢股拉回跌破 VWAP 後重新站回（大盤創高不能空時，反過來做多）
@@ -388,22 +388,41 @@ JUMP_15M = float(os.environ.get("DT_JUMP_15M", "0.005"))   # 急殺／急拉：1
 JUMP_HL = float(os.environ.get("DT_JUMP_HL", "0.01"))       # 或從當日高點回落／低點反彈 ≥ 1%
 
 
-OR_END = (9, 15)  # 指數開盤區間：09:00–09:15
+OR_END = (9, 15)    # 指數開盤區間：09:00–09:15
+LATE_FROM = (10, 0)  # 10:00 以後的急殺：漲了一段後從高點殺下來，不用跌破開盤區
+
+
+BOUNCE_MIN = float(os.environ.get("DT_BOUNCE_MIN", "0.003"))  # 急殺後反彈至少 0.3% 才算一次反彈
+TURN_DOWN = float(os.environ.get("DT_TURN_DOWN", "0.002"))   # 從反彈高點再掉 0.2% 算轉弱
 
 
 def index_states(series: dict) -> dict:
-    """{(時,分): 漲跌幅} → {(時,分): (漲跌幅, 近 15 分鐘變動, 距當日高點, 距當日低點)}，都以昨收為基準。"""
+    """{(時,分): 漲跌幅} → {(時,分): (漲跌幅, 近15分變動, 距高, 距低, 跌破開盤區, 10點後急殺, 反彈不過高轉弱)}。"""
     out, hi, lo = {}, -9.0, 9.0
+    crash, low_after, bounce_hi = False, None, None
     keys = sorted(series)
     for i, k in enumerate(keys):
         r = series[k]
+        if r > hi:  # 創新高：急殺的劇本重來
+            crash, low_after, bounce_hi = False, None, None
         hi, lo = max(hi, r), min(lo, r)
         win = [series[x] for x in keys[:i + 1] if (k[0] * 60 + k[1]) - (x[0] * 60 + x[1]) <= 15]
         dn, up = r - max(win), r - min(win)  # 近 15 分鐘從高點跌了多少／從低點漲了多少
         chg = dn if abs(dn) >= abs(up) else up
         orl = [series[x] for x in keys[:i + 1] if x < OR_END]
         broke = k >= OR_END and bool(orl) and r < min(orl)   # 跌破開盤 15 分鐘的最低點
-        out[k] = (r, chg, r - hi, r - lo, broke)
+        late = k >= LATE_FROM and r - hi <= -JUMP_HL and chg <= -JUMP_15M  # 10:00 後從高點殺 1% 以上、而且是急殺
+        # 反彈不過高：先從高點殺 1% 以上 → 反彈至少 0.3% 但沒過前高 → 從反彈高點再掉 0.2%
+        if k >= OR_END and r - hi <= -JUMP_HL:
+            crash = True
+        if crash:
+            if low_after is None or r < low_after:
+                low_after, bounce_hi = r, None
+            elif r > low_after:
+                bounce_hi = r if bounce_hi is None else max(bounce_hi, r)
+        lhf = bool(crash and bounce_hi is not None and bounce_hi - low_after >= BOUNCE_MIN
+                   and bounce_hi < hi and r <= bounce_hi - TURN_DOWN)
+        out[k] = (r, chg, r - hi, r - lo, broke, late, lhf)
     return out
 
 
@@ -456,6 +475,14 @@ def mkt_ok(st, side: int, thr) -> bool:
         return False
     r, chg, off_hi, off_lo = st[:4] if isinstance(st, tuple) else (st, 0.0, 0.0, 0.0)
     broke = st[4] if isinstance(st, tuple) and len(st) > 4 else True  # 跌破指數開盤區低點
+    late = st[5] if isinstance(st, tuple) and len(st) > 5 else False  # 10:00 後從高點急殺 1%
+    lhf = st[6] if isinstance(st, tuple) and len(st) > 6 else False   # 急殺後反彈不過高、轉弱
+    if thr == "bouncefail":  # 急殺後反彈不過前高又轉弱才空（不追殺在最低點）
+        return side == -1 and lhf
+    if thr == "crash2":  # 急殺空第二種：跌破開盤區的急殺，或 10:00 後從高點急殺 1% 以上（今天 11 點那種）
+        if side == -1:
+            return r > 0 and (((chg <= -JUMP_15M or off_hi <= -JUMP_HL) and broke) or late)
+        return False
     if thr == "crash":  # 大盤還在紅盤，但急殺（15 分鐘跌 ≥0.5% 或從高點回落 ≥1%）
         if side == -1:  # 急殺還要跌破指數開盤 15 分鐘的最低點，開盤後的震盪不算
             return r > 0 and (chg <= -JUMP_15M or off_hi <= -JUMP_HL) and broke
@@ -690,6 +717,10 @@ def mkt_label(prm, side=1):
         return "大盤紅盤創高時才做多"
     if m == "crash":
         return "大盤紅盤急殺才空" if side == -1 else "大盤黑盤急拉才做"
+    if m == "crash2":
+        return "大盤紅盤急殺才空（含10點後從高點殺1%）"
+    if m == "bouncefail":
+        return "大盤急殺後反彈不過高才空"
     if side == 1:
         return f"大盤≥{m:+.1%}才做"
     return "大盤翻黑才空" if m == 0 else f"大盤≤{m:+.1%}才空"
@@ -830,14 +861,22 @@ def optimize():
 
 
 # ---------------------------------------------------------------- 回放：某一天照策略會怎麼做
-REPLAY_EXTRA: dict = {}  # 對照組：{"名稱": (策略, 參數)}，想比較別的設定時加在這裡
+REPLAY_EXTRA: dict = {  # 對照組：沒啟用的設定也拿來比，看當天如果用了會怎樣
+    "急殺空（含10點後從高點殺1%）": ("FADE2", {"gap": 0.03, "trigger": "rise", "only_weak": False, "start": "09:15",
+                                        "target": "prevclose", "mkt": "crash2", "ext": None, "kbar": None}),
+    "反彈不過高空": ("FADE2", {"gap": 0.03, "trigger": "rise", "only_weak": False, "start": "09:15",
+                             "target": "prevclose", "mkt": "bouncefail", "ext": None, "kbar": None}),
+    "急殺空（盤中漲≥2%版）": ("FADE2", {"gap": 0.02, "trigger": "rise", "only_weak": False, "start": "09:15",
+                                  "target": "prevclose", "mkt": "crash2", "ext": None, "kbar": "body"}),
+}
 
 
 def replay(day_str: str | None = None):
     """用 Yahoo 5 分 K 重跑某一天（預設今天）：啟用中的策略＋對照組，逐筆列出進出場，發給你自己。"""
     sectors = S.load_sectors()
     S.load_best_params()
-    day = datetime.strptime(day_str, "%Y-%m-%d").date() if day_str else datetime.now(TPE).date()
+    day = datetime.strptime(day_str.strip().replace("/", "-").replace(".", "-"), "%Y-%m-%d").date() \
+        if day_str and day_str.strip() else datetime.now(TPE).date()
     enabled = {k: v["params"] for k, v in json.loads(PARAMS_FILE.read_text(encoding="utf-8")).get("strategies", {}).items()} \
         if PARAMS_FILE.exists() else {}
     runs = [(NAMES[k], k, v) for k, v in enabled.items()] + [(f"對照：{n}", k, v) for n, (k, v) in REPLAY_EXTRA.items()]
@@ -924,13 +963,14 @@ def mis_quotes(codes: list[str]) -> dict[str, dict]:
             continue
         for m in j.get("msgArray") or []:
             c = str(m.get("c", "")).strip()
-            z = _num(m.get("z"))
-            if z is None:  # 這一刻沒成交：用最佳買價
-                z = _num(str(m.get("b", "")).split("_")[0])
+            pos = lambda v: v if v and v > 0 else None  # noqa: E731  報價 0／"-" 都當成沒有
+            z = pos(_num(m.get("z")))
+            if z is None:  # 這一刻沒成交：用最佳買價，再不行用最佳賣價（漲跌停鎖住時常是 0）
+                z = pos(_num(str(m.get("b", "")).split("_")[0])) or pos(_num(str(m.get("a", "")).split("_")[0]))
             if not c or z is None:
                 continue
-            out[c] = {"name": m.get("n", ""), "price": z, "open": _num(m.get("o")), "high": _num(m.get("h")),
-                      "low": _num(m.get("l")), "prev": _num(m.get("y")), "vol": _num(m.get("v")) or 0,
+            out[c] = {"name": m.get("n", ""), "price": z, "open": pos(_num(m.get("o"))), "high": pos(_num(m.get("h"))),
+                      "low": pos(_num(m.get("l"))), "prev": pos(_num(m.get("y"))), "vol": _num(m.get("v")) or 0,
                       "date": m.get("d"), "time": m.get("t")}
         time.sleep(1)
     return out
@@ -982,13 +1022,15 @@ class Live:
         self.done: set = set()           # 今天已經做過的 (策略, 代號)
         self.hot: set = set()            # 前一天成交值前 N 大
         self.mret = None                 # 加權指數狀態 (漲跌幅, 15 分變動, 距高, 距低)
-        self.ix_hist: list = []          # [(分鐘數, 漲跌幅)]
+        self.ix_series: dict = {}        # {(時, 分): 加權指數漲跌幅}
         self._cur = None                 # 正在判斷的那一檔（K 線確認用）
         self.us = None                   # 前一晚費半漲跌
         self.asia = None                 # 日經＋韓綜合即時漲跌
 
     def update(self, q: dict, now: datetime):
         for c, x in q.items():
+            if not x.get("price") or x["price"] <= 0:
+                continue
             s = self.st.setdefault(c, {"pv": 0.0, "cv": 0.0, "last_vol": None, "bars": [], "bar_start": None,
                                       "bar_vol0": x["vol"], "range": None, "name": x["name"]})
             if s["last_vol"] is not None and x["vol"] > s["last_vol"]:
@@ -996,7 +1038,12 @@ class Live:
                 s["pv"] += dv * x["price"]
                 s["cv"] += dv
             s["last_vol"] = x["vol"]
-            s.update(price=x["price"], open=x["open"], high=x["high"], low=x["low"], prev=x["prev"])
+            s["price"] = x["price"]
+            for k in ("open", "high", "low", "prev"):  # 這次沒給（0／空白）就沿用上一次的值
+                if x.get(k):
+                    s[k] = x[k]
+                else:
+                    s.setdefault(k, None)
             s["vwap"] = s["pv"] / s["cv"] if s["cv"] else x["price"]
             slot = now.replace(minute=now.minute - now.minute % 5, second=0, microsecond=0)
             if s["bar_start"] != slot:  # 新的 5 分鐘：結算上一根
@@ -1025,7 +1072,8 @@ class Live:
         if hm >= LAST_ENTRY:
             return
         for c, s in self.st.items():
-            if not s.get("new_bar") or not s["bars"] or not s.get("open"):
+            if not s.get("new_bar") or not s["bars"] or not s.get("open") or not s.get("prev") \
+                    or not s.get("high") or not s.get("low"):
                 continue
             s["new_bar"] = False
             self._cur = s
@@ -1173,6 +1221,8 @@ class Live:
             if not s:
                 continue
             px, side = s["price"], p["side"]
+            if not px or px <= 0 or abs(px / p["entry"] - 1) > 0.25:  # 報價異常（0 或離譜跳動）就跳過這一輪
+                continue
             p["peak"] = max(p["peak"], px) if side == 1 else min(p["peak"], px)
             why = None
             if closing:
@@ -1248,7 +1298,7 @@ def live():
                       + [f"・{NAMES[k]}：{label(k, v)}" for k, v in enabled.items()]
                       + [f"🌏 費半昨晚 {bot.us:+.2%}" if bot.us is not None else "🌏 費半：抓不到",
                          "🌏 目前 " + ("｜".join(f"{GLOBAL_LIVE[k]} {v:+.2%}" for k, v in each.items()) or "抓不到"),
-                         f"漲停或碰過漲停的股票不放空｜大盤紅盤又在創高時不放空（可做多）｜空單停損最高：今天漲幅 +{SHORT_STOP_MAX:.0%}",
+                         f"停損最多 {MAX_STOP:.0%}｜漲停或碰過漲停的股票不放空｜大盤紅盤又在創高時不放空（可做多）｜空單停損最高：今天漲幅 +{SHORT_STOP_MAX:.0%}",
                          "訊號出現才會通知，沒訊號代表條件沒到"]))
     bot.save(status_sent)
     sent = lambda text: S.send_telegram(text)  # noqa: E731  發給所有訂閱者
@@ -1268,14 +1318,8 @@ def live():
             if ix and ix.get("price") and ix.get("prev"):
                 r = ix["price"] / ix["prev"] - 1
                 mins = now.hour * 60 + now.minute
-                bot.ix_hist.append((mins, r))
-                win = [x for m, x in bot.ix_hist if mins - m <= 15]
-                rs = [x for _, x in bot.ix_hist]
-                dn, upm = r - max(win), r - min(win)  # 近 15 分鐘從高點跌了多少／從低點漲了多少
-                chg = dn if abs(dn) >= abs(upm) else upm
-                orl = [x for m, x in bot.ix_hist if m < OR_END[0] * 60 + OR_END[1]]
-                broke = mins >= OR_END[0] * 60 + OR_END[1] and bool(orl) and r < min(orl)
-                bot.mret = (r, chg, r - max(rs), r - min(rs), broke)
+                bot.ix_series[(now.hour, now.minute)] = r  # 每分鐘留最後一筆，跟回測用同一套算法
+                bot.mret = index_states(bot.ix_series)[(now.hour, now.minute)]
             if q and next(iter(q.values())).get("date") not in (None, today.strftime("%Y%m%d")):
                 print("即時報價不是今天的（休市？），結束")
                 S.send_telegram("⚡ 今天盤中沒有即時報價（臨時休市／颱風假？），當沖停止盯盤", only_owner=True)
