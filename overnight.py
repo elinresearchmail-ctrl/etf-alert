@@ -159,15 +159,20 @@ def optimize():
                      "test": stats(backtest(F, p, test, iu, otc_codes))})
     ok = [r for r in rows if r["train"]["n"] >= min_train and r["train"]["exp"] >= min_exp and r["train"]["win"] >= min_win]
     simple = lambda p: (p["mkt"] is not None) + (p["limit"] == "exclude")  # noqa: E731
-    rank = lambda r: (-int(r["train"]["win"] * 10 + 1e-9), -round(r["train"]["exp"], 4), simple(r["p"]))  # noqa: E731  勝率 10% 一級，同級比報酬
-    ok.sort(key=rank)
+    def ranker(pool):  # 跟最高勝率差 5 個百分點以內算同一級，同級比每筆報酬
+        top = max((r["train"]["win"] for r in pool), default=0)
+        inb = lambda r: r["train"]["win"] >= top - 0.05 - 1e-9  # noqa: E731
+        return lambda r: (0 if inb(r) else 1, 0 if inb(r) else -int(r["train"]["win"] * 20),
+                          -round(r["train"]["exp"], 4), simple(r["p"]))
+    ok.sort(key=ranker(ok))
     test_ok = lambda r: (r["test"]["n"] >= min_test and r["test"]["exp"] >= min_exp  # noqa: E731
                          and r["test"]["win"] >= min_win)
     best = next((r for r in ok if test_ok(r)), None)
     watch = None
     if not best:  # 你要保留隔日沖：沒有正式過關時，挑「訓練期至少不賠、驗證期過關」的當觀察版照發
-        cand = sorted((r for r in rows if r["train"]["n"] >= min_train and r["train"]["exp"] > 0
-                       and r["train"]["win"] >= min_win and test_ok(r)), key=rank)
+        cand = [r for r in rows if r["train"]["n"] >= min_train and r["train"]["exp"] > 0
+                and r["train"]["win"] >= min_win and test_ok(r)]
+        cand.sort(key=ranker(cand))
         watch = cand[0] if cand else None
     d0, d1, d2 = F["ret"].index[25], F["ret"].index[split], F["ret"].index[n - 1]
     lines = [f"🌙 隔日沖策略篩選（{len(rows)} 組，股票池＝成交值前 {POOL_N} 大）",
