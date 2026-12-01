@@ -123,9 +123,12 @@ GRIDS = {
     "FADE2": {"gap": [0.02, 0.03, 0.05], "trigger": ["gap", "rise"], "only_weak": [True, False],
               "start": ["09:05", "09:15"], "target": ["prevclose", "r2"], "mkt": ["crash", "crash2", "bouncefail"], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
     "MOMO": {"start": ["09:15", "09:45"], "up": [0.02, 0.04], "mkt": [0.0, 0.005, "swing", "high"], "vol_mult": [1.0, 1.5],
-             "exit": ["vwap", "trail1.5"], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
+             "exit": ["vwap", "trail1.5"], "mexit": [None, 0.005, 0.01], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
     # 紅盤拉回轉強做多：開高的強勢股拉回跌破 VWAP 後重新站回（大盤創高不能空時，反過來做多）
-    "DIP": {"gap": [0.02, 0.03, 0.05], "start": ["09:15", "09:45"], "exit": ["vwap", "hod"],
+    # protect：賺到 1% 以後保護獲利——be＝停損拉到成本上方（不讓賺的變賠）、trail＝從最高點回落 1% 就出
+    # mexit：做多後大盤從進場以來的高點回落這麼多就先出（None＝不看，抱到停利／停損／13:15）
+    "DIP": {"gap": [0.02, 0.03, 0.05], "start": ["09:15", "09:45"], "exit": ["vwap", "hod"], "mexit": [None, 0.005],
+            "protect": [None, "be", "trail"],
             "mkt": [None, "high", "swing"], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
 }
 NAMES = {"ORB": "開盤區間突破", "LEAD": "強勢龍頭追價", "FADE": "翻黑空（衝高回落）", "FADE2": "急殺空（衝高回落）",
@@ -552,7 +555,7 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
     xok = lambda k, side: (ext_ok(ext, side, us, at_time(asia, t[k]) if ext == "us+asia" else None)  # noqa: E731
                            and kbar_ok(kb, side, o[k], h[k], l[k], c[k], o[k - 1] if k else None, c[k - 1] if k else None))
 
-    def run_trade(k, side, stop, target, trail=None, vwap_exit=False):
+    def run_trade(k, side, stop, target, trail=None, vwap_exit=False, mexit=None, protect=None):
         if k >= exit_i or t[k] >= LAST_ENTRY:
             return None
         entry = o[k]
@@ -566,6 +569,7 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
         if abs(stop / entry - 1) < MIN_STOP:
             return None
         peak = entry
+        ipk = None  # 進場後大盤最高漲跌幅
 
         def done(j, px, why):
             if detail is not None:
@@ -576,7 +580,7 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
         for j in range(k, exit_i + 1):
             if side == 1:
                 if l[j] <= stop:
-                    return done(j, stop, "停損")
+                    return done(j, stop, "獲利保護出場" if stop >= entry else "停損")
                 if target and h[j] >= target:
                     return done(j, target, "停利")
                 peak = max(peak, h[j])
@@ -584,6 +588,13 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
                     return done(j, c[j], "高點回落")
                 if vwap_exit and c[j] < vwap[j]:
                     return done(j, c[j], "跌破VWAP")
+                m = mret(j) if mexit else None
+                if m:
+                    ipk = m[0] if ipk is None else max(ipk, m[0])
+                    if m[0] - ipk <= -mexit:
+                        return done(j, c[j], "大盤回落")
+                if protect and peak >= entry * (1 + PROTECT_AT):  # 這根結束後才調停損（下一根起生效，不偷看）
+                    stop = max(stop, protect_stop(protect, entry, peak))
             else:
                 if h[j] >= stop:
                     return done(j, stop, "停損")
@@ -666,8 +677,9 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
             if v[k] < prm["vol_mult"] * v[:k].mean() or c[k] >= up_px * 0.985:
                 continue
             if prm["exit"] == "vwap":
-                return run_trade(k + 1, 1, stop=vwap[k] * 0.99, target=None, vwap_exit=True)
-            return run_trade(k + 1, 1, stop=o[min(k + 1, len(o) - 1)] * 0.97, target=None, trail=0.015)
+                return run_trade(k + 1, 1, stop=vwap[k] * 0.99, target=None, vwap_exit=True, mexit=prm.get("mexit"))
+            return run_trade(k + 1, 1, stop=o[min(k + 1, len(o) - 1)] * 0.97, target=None, trail=0.015,
+                             mexit=prm.get("mexit"))
         return None
 
     if strategy == "DIP":
@@ -688,8 +700,10 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
             if prm["exit"] == "hod":
                 if hmax[k] < o[k + 1] * 1.01:
                     return None  # 離今天高點不到 1%，扣掉成本沒什麼賺頭
-                return run_trade(k + 1, 1, stop=lmin[k] * 0.998, target=hmax[k])
-            return run_trade(k + 1, 1, stop=max(lmin[k] * 0.998, vwap[k] * 0.985), target=None, vwap_exit=True)
+                return run_trade(k + 1, 1, stop=lmin[k] * 0.998, target=hmax[k], mexit=prm.get("mexit"),
+                                 protect=prm.get("protect"))
+            return run_trade(k + 1, 1, stop=max(lmin[k] * 0.998, vwap[k] * 0.985), target=None, vwap_exit=True,
+                             mexit=prm.get("mexit"), protect=prm.get("protect"))
         return None
     return None
 
@@ -765,13 +779,31 @@ def _label2(strategy, prm):
     return _label(strategy, prm) + f"｜{mkt_label(prm, -1 if strategy in ('FADE', 'FADE2') else 1)}"
 
 
+PROTECT_AT = 0.01     # 賺到 1% 才啟動獲利保護
+PROTECT_TRAIL = 0.01  # trail：從最高點回落 1% 出場
+
+
+def protect_stop(mode, entry, peak):
+    return entry * 1.003 if mode == "be" else peak * (1 - PROTECT_TRAIL)  # be：成本上方 0.3%（蓋過手續費＋稅）
+
+
+def protect_text(mode) -> str:
+    return {"be": f"賺 {PROTECT_AT:.0%} 後停損拉到成本（保本）",
+            "trail": f"賺 {PROTECT_AT:.0%} 後從最高點回落 {PROTECT_TRAIL:.0%} 就出"}.get(mode, "")
+
+
+def mexit_label(prm) -> str:
+    return ((f"｜{protect_text(prm['protect'])}" if prm.get("protect") else "")
+            + (f"｜大盤從進場後高點回落{prm['mexit']:.1%}就出" if prm.get("mexit") else ""))
+
+
 def _label(strategy, prm):
     if strategy == "DIP":
         return (f"開盤跳空≥{prm['gap']:.0%}｜{prm['start']}後｜跌破VWAP後站回就買"
-                f"｜{'回今日高點停利' if prm['exit'] == 'hod' else '再破VWAP出'}")
+                f"｜{'回今日高點停利' if prm['exit'] == 'hod' else '再破VWAP出'}{mexit_label(prm)}")
     if strategy == "MOMO":
         return (f"{prm['start']}後｜漲≥{prm['up']:.0%}｜{mkt_label(prm, 1)}｜量{prm['vol_mult']}x"
-                f"｜{'破VWAP出' if prm['exit'] == 'vwap' else '回落1.5%出'}")
+                f"｜{'破VWAP出' if prm['exit'] == 'vwap' else '回落1.5%出'}{mexit_label(prm)}")
     if strategy == "ORB":
         return (f"區間{prm['range_min']}分｜量{prm['vol_mult']}x｜停利{prm['target_r']}R｜停損{'中線' if prm['stop'] == 'mid' else '另一端'}"
                 f"｜{'只做多' if prm['side'] == 'long' else '多空'}｜區間≥{prm['min_width']:.1%}")
@@ -906,6 +938,13 @@ def replay(day_str: str | None = None):
     enabled = {k: v["params"] for k, v in json.loads(PARAMS_FILE.read_text(encoding="utf-8")).get("strategies", {}).items()} \
         if PARAMS_FILE.exists() else {}
     runs = [(NAMES[k], k, v) for k, v in enabled.items()] + [(f"對照：{n}", k, v) for n, (k, v) in REPLAY_EXTRA.items()]
+    for k in ("DIP", "MOMO"):  # 做多策略：對照「大盤回落就先出」版本
+        if k in enabled and not enabled[k].get("mexit"):
+            runs.append((f"對照：{NAMES[k]}＋大盤回落0.5%就出", k, {**enabled[k], "mexit": 0.005}))
+    if "DIP" in enabled:  # 對照：賺到 1% 後的獲利保護
+        for mode in ("be", "trail"):
+            if enabled["DIP"].get("protect") != mode:
+                runs.append((f"對照：{NAMES['DIP']}＋{protect_text(mode)}", "DIP", {**enabled["DIP"], "protect": mode}))
     sector_codes = {c for cs in sectors.values() for c in cs}
     pool = top_value_codes(TOP_N * 2)
     hot, hot_closes = hot_by_day(pool, TOP_N) if pool else ({}, {})
@@ -931,11 +970,19 @@ def replay(day_str: str | None = None):
                  for r in S._get_json("https://openapi.twse.com.tw/v1/opendata/t187ap03_L")}
     except Exception:  # noqa: BLE001
         pass
+    miss = [c for c in prepared if c not in names]
+    if miss:  # 上櫃股名稱不在上市清單，用即時報價補
+        try:
+            names.update({c: q["name"] for c, q in mis_quotes(miss).items() if q.get("name")})
+        except Exception:  # noqa: BLE001
+            pass
     ix = index.get(day, {})
     ix_close = ix[max(ix)][0] if ix else None
+    ox_close = otc_ix[max(otc_ix)][0] if otc_ix else None
     lines = [f"🔁 策略回放 {day:%m/%d}（用當天 5 分 K 重跑，跟盤中邏輯相同）",
-             f"加權指數收盤 {ix_close:+.2%}" if ix_close is not None else "加權指數：缺",
-             f"股票池 {len(prepared)} 檔｜已扣成本 {COST:.2%}／筆｜每筆 20 萬試算", ""]
+             (f"加權指數收盤 {ix_close:+.2%}" if ix_close is not None else "加權指數：缺")
+             + (f"｜櫃買指數收盤 {ox_close:+.2%}" if ox_close is not None else "｜櫃買指數：缺"),
+             f"股票池 {len(prepared)} 檔｜已扣成本 {COST:.2%}／筆｜拉回做多每筆 {SIZE.get('DIP', BASE_SIZE) // 10000} 萬、其他 {BASE_SIZE // 10000} 萬試算", ""]
     for title, strat, prm in runs:
         trades = []
         for code, arr in prepared.items():
@@ -955,7 +1002,7 @@ def replay(day_str: str | None = None):
             lines += [head, "  今天沒有訊號", ""]
             continue
         lines += [head, f"  {len(trades)} 筆｜勝率 {win / len(trades):.0%}｜每筆 {sum(rets) / len(rets):+.2%}"
-                        f"｜合計 {sum(rets) * 200000:+,.0f} 元"]
+                        f"｜合計 {sum(rets) * SIZE.get(strat, BASE_SIZE):+,.0f} 元"]
         for t_in, code, r, d in trades[:25]:
             side = "多" if d["side"] == 1 else "空"
             lines.append(f"  {'✅' if r > 0 else '⛔'} {t_in} {side} {code} {names.get(code, '')} {d['entry']:g}→{d['exit']:g}（{d['t_out']} {d['why']}）{r:+.2%}")
@@ -1220,7 +1267,10 @@ class Live:
                                 "t_in": datetime.now(TPE).strftime("%H:%M"),
                                 "name": name, "trail": strat in ("LEAD", "MOMO") and self.enabled[strat]["exit"] != "vwap",
                                 "vwap_exit": vwap_exit if vwap_exit is not None else
-                                (strat in ("LEAD", "MOMO") and self.enabled[strat]["exit"] == "vwap")}
+                                (strat in ("LEAD", "MOMO") and self.enabled[strat]["exit"] == "vwap"),
+                                "mexit": (self.enabled.get(strat) or {}).get("mexit") if side == 1 else None,
+                                "protect": (self.enabled.get(strat) or {}).get("protect") if side == 1 else None,
+                                "ex": s.get("ex")}
         arrow = "🟥 做多" if side == 1 else "🟩 放空"
         size = SIZE.get(strat, BASE_SIZE)
         msg = [f"⚡ 當沖訊號｜{NAMES[strat]}", f"{arrow} {name} @ {price:.2f}", f"停損 {stop:.2f}"]
@@ -1228,6 +1278,10 @@ class Live:
             msg.append(f"停利 {target:.2f}")
         if note:
             msg.append(note)
+        if self.pos[(strat, c)]["protect"]:
+            msg.append(protect_text(self.pos[(strat, c)]["protect"]))
+        if self.pos[(strat, c)]["mexit"]:
+            msg.append(f"{'櫃買' if s.get('ex') == 'otc' else '加權'}指數從進場後高點回落 {self.pos[(strat, c)]['mexit']:.1%} 就先出場")
         msg.append(f"建議部位約 {size / 1e4:g} 萬（停損最多虧約 {size * abs(stop / price - 1):,.0f} 元）")
         msg.append("13:15 前一律平倉｜僅為規則訊號，不構成投資建議")
         send("\n".join(msg))
@@ -1265,13 +1319,26 @@ class Live:
             if closing:
                 why = "13:15 收盤前平倉"
             elif (side == 1 and px <= p["stop"]) or (side == -1 and px >= p["stop"]):
-                why = "停損"
+                why = "獲利保護出場" if p.get("moved") else "停損"
             elif p["target"] and ((side == 1 and px >= p["target"]) or (side == -1 and px <= p["target"])):
                 why = "停利"
             elif p.get("vwap_exit") and px < s["vwap"]:
                 why = "跌破 VWAP"
             elif p["trail"] and px <= p["peak"] * 0.985:
                 why = "高點回落 1.5%"
+            if not why and p.get("mexit"):
+                m = self.mret_otc if p.get("ex") == "otc" and self.mret_otc is not None else self.mret_tse
+                if m:
+                    p["ipk"] = m[0] if p.get("ipk") is None else max(p["ipk"], m[0])
+                    if m[0] - p["ipk"] <= -p["mexit"]:
+                        why = f"{'櫃買' if p.get('ex') == 'otc' else '加權'}指數從進場後高點回落 {p['mexit']:.1%}"
+            if not why and p.get("protect") and side == 1 and p["peak"] >= p["entry"] * (1 + PROTECT_AT):
+                new = to_tick(protect_stop(p["protect"], p["entry"], p["peak"]), 1)
+                if new > p["stop"]:
+                    if not p.get("moved"):
+                        send(f"🔒 獲利保護啟動｜{p['name']}\n已賺 {p['peak'] / p['entry'] - 1:+.1%}，停損上移到 {new:g}"
+                             f"（{protect_text(p['protect'])}）")
+                    p["stop"], p["moved"] = new, True
             if why:
                 ret = (px / p["entry"] - 1) if side == 1 else (p["entry"] / px - 1)
                 send(f"{'✅' if ret - COST > 0 else '⛔'} 當沖出場｜{why}\n{p['name']} {p['entry']:.2f} → {px:.2f}"
