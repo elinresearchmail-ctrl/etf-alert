@@ -35,7 +35,8 @@ COST = 2 * FEE + 0.003
 MAX_PER_DAY = int(os.environ.get("ON_MAX_PER_DAY", "5"))
 POOL_N = int(os.environ.get("ON_POOL", "300"))
 GRID = {"up": [0.04, 0.06, 0.08], "near": [0.10, 0.25], "vol": [1.5, 2.0],
-        "limit": ["exclude", "include"], "mkt": [None, "up"], "exit": ["open", "close"]}
+        "limit": os.environ.get("ON_LIMIT", "exclude").split(","), "mkt": [None, "up"], "exit": ["open", "close"]}
+# 漲停鎖死的股票收盤幾乎排不到，回測假設買得到會高估成績，所以預設不買（ON_LIMIT=exclude,include 可以兩種都測）
 
 
 def label(p: dict) -> str:
@@ -171,7 +172,8 @@ def optimize():
         lines += ["⚠️ 沒有組合通過驗證，不發隔日沖訊號"]
         if PARAMS_FILE.exists():
             PARAMS_FILE.unlink()
-    lines.append("提醒：用日線回測，假設收盤價買得到；漲停鎖死時實際常排不到。僅為規則篩選，不構成投資建議")
+    lines.append("提醒：用日線回測，假設收盤價買得到（已排除漲停鎖死、排不到的股票）；"
+                 "股票池用最近的成交值排名，可能偏向近期強勢股。僅為規則篩選，不構成投資建議")
     msg = "\n".join(lines)
     print(msg)
     S.send_telegram(msg)
