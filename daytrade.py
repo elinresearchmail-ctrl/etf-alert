@@ -1264,13 +1264,16 @@ def live():
             status_sent = True
             bot0.save(True)
 
-    if not PARAMS_FILE.exists():
-        print("還沒有 daytrade_params.json，請先跑一次當沖策略篩選")
-        status("⚡ 今日當沖：還沒有篩選結果，今天不發當沖訊號")
-        return
-    enabled = {k: v["params"] for k, v in json.loads(PARAMS_FILE.read_text(encoding="utf-8")).get("strategies", {}).items()}
-    if not enabled:
-        print("沒有任何當沖策略通過篩選，今天不發訊號")
+    import overnight as ON
+    on_p = ON.load_params()                       # 隔日沖：今天 13:20 要不要挑股
+    on_book = ON._load_book()                     # 隔日沖：昨天買的，今天要賣
+    on_pending = [x["code"] for x in on_book.get("picks", [])] \
+        if not on_book.get("done") and on_book.get("date") and on_book["date"] != str(datetime.now(TPE).date()) else []
+    enabled = {}
+    if PARAMS_FILE.exists():
+        enabled = {k: v["params"] for k, v in json.loads(PARAMS_FILE.read_text(encoding="utf-8")).get("strategies", {}).items()}
+    if not enabled and not on_p and not on_pending:
+        print("沒有任何當沖／隔日沖策略通過篩選，今天不發訊號")
         status("⚡ 今日當沖：沒有策略通過篩選，今天不發當沖訊號（ETF 折溢價、波段照常）")
         return
     sectors = S.load_sectors()
@@ -1280,7 +1283,7 @@ def live():
         hot = set(top_value_codes(TOP_N))
     except Exception as e:  # noqa: BLE001
         print("成交值排行抓取失敗：", e)
-    codes = sorted({c for cs in sectors.values() for c in cs} | hot)
+    codes = sorted((({c for cs in sectors.values() for c in cs} | hot) if enabled else set()) | set(on_pending))
     print(f"盯盤 {len(codes)} 檔（成交值前 {TOP_N} 大 {len(hot)} 檔）")
     ctx, _ = daily_context(sectors)
     today = datetime.now(TPE).date()
@@ -1294,8 +1297,11 @@ def live():
     bot.asia, each = global_now()
     asia_at = time.time()
     bot.restore()
-    status("\n".join(["⚡ 今日當沖啟用（09:00–13:15 盯盤）："]
+    status("\n".join(["⚡ 今日當沖啟用（09:00–13:15 盯盤）：" if enabled else "⚡ 今日當沖：沒有策略過關"]
                       + [f"・{NAMES[k]}：{label(k, v)}" for k, v in enabled.items()]
+                      + ([f"🌙 隔日沖：13:20 發候選｜{ON.label(on_p)}"] if on_p else [])
+                      + ([f"🌙 昨天隔日沖 {len(on_pending)} 檔，今天{'開盤' if (on_book.get('params') or {}).get('exit') == 'open' else '收盤前'}賣出"]
+                         if on_pending else [])
                       + [f"🌏 費半昨晚 {bot.us:+.2%}" if bot.us is not None else "🌏 費半：抓不到",
                          "🌏 目前 " + ("｜".join(f"{GLOBAL_LIVE[k]} {v:+.2%}" for k, v in each.items()) or "抓不到"),
                          f"停損最多 {MAX_STOP:.0%}｜漲停或碰過漲停的股票不放空｜大盤紅盤又在創高時不放空（可做多）｜空單停損最高：今天漲幅 +{SHORT_STOP_MAX:.0%}",
@@ -1330,13 +1336,25 @@ def live():
                     bot.st.setdefault(c, {"pv": 0.0, "cv": 0.0, "last_vol": None, "bars": [], "bar_start": None,
                                           "bar_vol0": q[c]["vol"], "range": None, "name": q[c]["name"]})["started_before_range"] = True
             bot.update(q, now)
-            bot.check(now, sent)
+            if enabled:
+                bot.check(now, sent)
             bot.manage(now, sent)
             bot.save(status_sent)
+            if on_pending and (now.hour, now.minute) >= (9, 1):  # 隔日沖：昨天買的今天賣
+                final = (now.hour, now.minute) >= EXIT_HHMM
+                if ON.live_exit({c: q[c] for c in on_pending if c in q}, now, sent, final=final):
+                    on_pending = []
         except Exception as e:  # noqa: BLE001  單次出錯不中斷整天
             print("loop error:", repr(e))
-        if (now.hour, now.minute) >= EXIT_HHMM:
-            print("13:15 收工")
+        if (now.hour, now.minute) >= EXIT_HHMM and not on_pending:
+            if on_p:  # 隔日沖：等到 13:20 挑股
+                while (datetime.now(TPE).hour, datetime.now(TPE).minute) < (13, 20):
+                    time.sleep(20)
+                try:
+                    ON.live_pick(mis_quotes, bot.mret, sent)
+                except Exception as e:  # noqa: BLE001
+                    print("隔日沖挑股失敗：", repr(e))
+            print("收工")
             return
         time.sleep(10)
 

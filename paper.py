@@ -26,6 +26,7 @@ JDIR = S.ROOT / "journal"
 BOOK = JDIR / "swing_book.json"
 SWING = JDIR / "swing.csv"
 DAYTRADE = JDIR / "daytrade.csv"
+OVERNIGHT = JDIR / "overnight.csv"
 SWING_COLS = ["進場日", "出場日", "模式", "族群", "多", "空", "進場價", "出場價", "天數", "報酬", "損益", "原因"]
 MODE_NAME = {"多頭": "族群做多", "拉回": "強勢股拉回", "空頭": "族群放空", "配對": "多強空弱"}
 
@@ -170,7 +171,8 @@ def _read_csv(path) -> list[dict]:
     with path.open(encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
     # 排除報價異常的紀錄（例如出場價 0：盤中抓到空白報價誤判停損）
-    return [r for r in rows if not ("出場價" in r and "進場價" in r and _bad(r))]
+    return [r for r in rows if not ("出場價" in r and "進場價" in r and _bad(r))
+            and not ("賣出價" in r and _bad({"進場價": r.get("買進價"), "出場價": r.get("賣出價")}))]
 
 
 def _bad(r) -> bool:
@@ -202,6 +204,16 @@ def daily_report(today: date, events: list, p, i: int, nm, official_ok: bool) ->
         lines.append(f"合計：{_stats(rets)}｜每筆 {DT_SIZE / 1e4:g} 萬試算 {sum(rets) * DT_SIZE:+,.0f} 元")
     else:
         lines.append("今天沒有當沖交易")
+    on = [r for r in _read_csv(OVERNIGHT) if r["賣出日"] == str(today)]
+    lines += ["", "🌙【隔日沖】今天賣出"]
+    if on:
+        rets = [float(r["扣成本報酬"]) for r in on]
+        for r in on:
+            lines.append(f"{'✅' if float(r['扣成本報酬']) > 0 else '⛔'} {r['代號']} {r['名稱']} {r['買進價']}→{r['賣出價']}"
+                         f"（{r['買進日'][5:].replace('-', '/')} 買）{float(r['扣成本報酬']):+.2%}")
+        lines.append(f"合計：{_stats(rets)}｜每檔 {DT_SIZE / 1e4:g} 萬試算 {sum(rets) * DT_SIZE:+,.0f} 元")
+    else:
+        lines.append("今天沒有隔日沖出場")
     lines += ["", f"📈【波段】（本金 {CAPITAL / 1e4:g} 萬紙上交易）"]
     if not official_ok:
         lines.append("⚠️ 官方收盤資料還沒出來，波段成績明天補算")
@@ -279,6 +291,18 @@ def weekly_report(today: date) -> str:
                 lines.append(f"  📐 回測對照｜{v.get('label', k)[:18]}…：勝率 {t['win']:.0%}｜每筆 {t['exp']:+.2%}")
     except Exception:  # noqa: BLE001
         pass
+    on = [r for r in _read_csv(OVERNIGHT) if a <= date.fromisoformat(r["賣出日"]) <= b]
+    lines += ["", "🌙【隔日沖】"]
+    if on:
+        rets = [float(r["扣成本報酬"]) for r in on]
+        lines.append(f"全部：{_stats(rets)}｜每檔 {DT_SIZE / 1e4:g} 萬試算 {sum(rets) * DT_SIZE:+,.0f} 元")
+    else:
+        lines.append("本週沒有隔日沖交易")
+    try:
+        t = json.loads((S.ROOT / "overnight_params.json").read_text(encoding="utf-8"))["test"]
+        lines.append(f"  📐 回測對照：勝率 {t['win']:.0%}｜每筆 {t['exp']:+.2%}")
+    except Exception:  # noqa: BLE001
+        pass
     sw = [r for r in _read_csv(SWING) if a <= date.fromisoformat(r["出場日"]) <= b]
     lines += ["", f"📈【波段】（本金 {CAPITAL / 1e4:g} 萬紙上交易，本週已出場）"]
     if sw:
@@ -304,6 +328,7 @@ def weekly_report(today: date) -> str:
     alld = [r for r in _read_csv(DAYTRADE) if date.fromisoformat(r["日期"]) <= today]
     lines += ["", "【開始實測至今】",
               f"當沖：{_stats([float(r['扣成本報酬']) for r in alld])}",
+              f"隔日沖：{_stats([float(r['扣成本報酬']) for r in _read_csv(OVERNIGHT) if date.fromisoformat(r['賣出日']) <= today])}",
               f"波段：{_stats([float(r['報酬']) for r in alls])}｜已實現 {sum(float(r['損益']) for r in alls):+,.0f} 元",
               "", "實測成績用訊號價格計算，未含實際下單的滑價；樣本少時勝率波動大，至少看 4 週再判斷"]
     return "\n".join(lines)
