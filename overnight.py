@@ -159,9 +159,16 @@ def optimize():
                      "test": stats(backtest(F, p, test, iu, otc_codes))})
     ok = [r for r in rows if r["train"]["n"] >= min_train and r["train"]["exp"] >= min_exp and r["train"]["win"] >= min_win]
     simple = lambda p: (p["mkt"] is not None) + (p["limit"] == "exclude")  # noqa: E731
-    ok.sort(key=lambda r: (-int(r["train"]["win"] * 20), -round(r["train"]["exp"], 4), simple(r["p"])))  # 勝率差 5% 內比報酬
-    best = next((r for r in ok if r["test"]["n"] >= min_test and r["test"]["exp"] >= min_exp
-                 and r["test"]["win"] >= min_win), None)
+    rank = lambda r: (-int(r["train"]["win"] * 10 + 1e-9), -round(r["train"]["exp"], 4), simple(r["p"]))  # noqa: E731  勝率 10% 一級，同級比報酬
+    ok.sort(key=rank)
+    test_ok = lambda r: (r["test"]["n"] >= min_test and r["test"]["exp"] >= min_exp  # noqa: E731
+                         and r["test"]["win"] >= min_win)
+    best = next((r for r in ok if test_ok(r)), None)
+    watch = None
+    if not best:  # 你要保留隔日沖：沒有正式過關時，挑「訓練期至少不賠、驗證期過關」的當觀察版照發
+        cand = sorted((r for r in rows if r["train"]["n"] >= min_train and r["train"]["exp"] > 0
+                       and r["train"]["win"] >= min_win and test_ok(r)), key=rank)
+        watch = cand[0] if cand else None
     d0, d1, d2 = F["ret"].index[25], F["ret"].index[split], F["ret"].index[n - 1]
     lines = [f"🌙 隔日沖策略篩選（{len(rows)} 組，股票池＝成交值前 {POOL_N} 大）",
              f"訓練 {d0:%Y/%m/%d}–{d1:%Y/%m/%d}｜驗證 {d1:%Y/%m/%d}–{d2:%Y/%m/%d}",
@@ -196,8 +203,16 @@ def optimize():
         PARAMS_FILE.write_text(json.dumps({"params": best["p"], "label": label(best["p"]), "train": best["train"],
                                            "test": best["test"], "updated": str(datetime.now(TPE).date())},
                                           ensure_ascii=False, indent=1), encoding="utf-8")
+    elif watch:
+        lines += [f"👀 觀察用（沒正式過關，照你的要求保留）：{label(watch['p'])}",
+                  f"   訓練 {fmt(watch['train'])}", f"   驗證 {fmt(watch['test'])}",
+                  "", f"⚠️ 訓練期每筆只賺 {watch['train']['exp']:+.2%}（門檻 {min_exp:.1%}），扣掉滑價可能打平；"
+                      "13:20 照發候選，建議小部位，看實測成績再決定"]
+        PARAMS_FILE.write_text(json.dumps({"params": watch["p"], "label": label(watch["p"]), "train": watch["train"],
+                                           "test": watch["test"], "watch": True, "updated": str(datetime.now(TPE).date())},
+                                          ensure_ascii=False, indent=1), encoding="utf-8")
     else:
-        lines += ["⚠️ 沒有組合通過驗證，不發隔日沖訊號"]
+        lines += ["⚠️ 沒有組合通過驗證（連訓練期不賠、驗證期過關的觀察版都沒有），不發隔日沖訊號"]
         if PARAMS_FILE.exists():
             PARAMS_FILE.unlink()
     lines.append("提醒：用日線回測，假設收盤價買得到（已排除漲停鎖死、排不到的股票）；"
@@ -272,7 +287,14 @@ def live_pick(mis_quotes, mret, send, mret_otc=None) -> int:
     if not picks:
         send("🌙 隔日沖：今天沒有符合條件的股票")
         return 0
-    lines = ["🌙 隔日沖候選（13:20）｜收盤前 13:25–13:30 買進", label(p), ""]
+    lines = ["🌙 隔日沖候選（13:20）｜收盤前 13:25–13:30 買進", label(p)]
+    try:
+        meta = json.loads(PARAMS_FILE.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        meta = {}
+    if meta.get("watch"):
+        lines.append(f"👀 觀察版：回測訓練期每筆只賺 {meta['train']['exp']:+.2%}、驗證期 {meta['test']['exp']:+.2%}，建議小部位")
+    lines.append("")
     for _, c, x, ret, vr, locked in picks:
         lines.append(f"🟥 {c} {x['name']} {x['price']:g}（{ret:+.2%}｜量 {vr:.1f} 倍{'｜漲停未鎖死，還有賣單' if locked else ''}）")
     lines += ["", f"{'明天開盤賣' if p['exit'] == 'open' else '明天收盤前賣'}｜僅為規則訊號，不構成投資建議"]
