@@ -147,24 +147,63 @@ INDEX_SYMS = ("^TWII", "^TWOII", "NQ=F", "^N225", "^KS11")
 OTC_INDEX = "^TWOII"                      # 櫃買指數：上櫃股票看它，上市股票看加權
 
 
+OTC_CACHE = DATA5 / "otc_codes.json"  # 上次抓到的上櫃清單，網路都抓不到時用
+
+
+def _codes_from(rows, keys=("SecuritiesCompanyCode", "Code", "代號", "股票代號", "公司代號")) -> set:
+    out = set()
+    for r in rows or []:
+        v = next((r.get(k) for k in keys if r.get(k)), None)
+        if v is None:  # 欄位名稱不同：找名字裡有 Code 的欄位
+            v = next((x for k, x in r.items() if "code" in str(k).lower()), None)
+        v = str(v or "").strip()
+        if v[:1].isdigit():
+            out.add(v)
+    return out
+
+
 def otc_set(codes) -> set:
-    """哪些是上櫃股票。優先用櫃買中心的上櫃行情清單（直接認得出來）；
-    抓不到才用「不在上市公司清單裡」推斷，但 00 開頭（ETF）一律當上市，避免上市 ETF 被誤判成上櫃。
-    兩個都抓不到就回傳空集合＝全部看加權。"""
+    """哪些是上櫃股票。依序試：櫃買中心上櫃行情清單 → 證交所上市全部行情（不在裡面的就是上櫃）→
+    上市公司清單（00 開頭 ETF 當上市）→ 上次存的清單。全部失敗才回傳空集合＝全部看加權。"""
+    codes = list(codes)
+    otc = None
     try:
-        rows = S._get_json("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes")
-        otc = {str(r.get("SecuritiesCompanyCode") or r.get("Code") or r.get("代號") or "").strip() for r in rows}
-        otc.discard("")
-        if len(otc) > 300:
-            return {c for c in codes if c in otc}
+        got = _codes_from(S._get_json("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes"))
+        if len(got) > 300:
+            otc, how = got, "櫃買中心清單"
     except Exception as e:  # noqa: BLE001
-        print("上櫃清單抓取失敗，改用上市清單推斷：", e)
+        print("上櫃清單抓取失敗：", e)
+    if otc is None:
+        try:
+            listed = _codes_from(S._get_json("https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"))
+            if len(listed) > 800:
+                otc, how = {c for c in codes if c not in listed}, "證交所上市行情反推"
+        except Exception as e:  # noqa: BLE001
+            print("上市行情清單抓取失敗：", e)
+    if otc is None:
+        try:
+            listed = _codes_from(S._get_json("https://openapi.twse.com.tw/v1/opendata/t187ap03_L"))
+            if len(listed) > 500:
+                otc, how = {c for c in codes if c not in listed and not c.startswith("00")}, "上市公司清單反推"
+        except Exception as e:  # noqa: BLE001
+            print("上市公司清單抓取失敗：", e)
+    if otc is not None:
+        try:
+            old = set(json.loads(OTC_CACHE.read_text())) if OTC_CACHE.exists() else set()
+            OTC_CACHE.parent.mkdir(parents=True, exist_ok=True)
+            OTC_CACHE.write_text(json.dumps(sorted((old - set(codes)) | {c for c in codes if c in otc})))
+        except Exception:  # noqa: BLE001
+            pass
+        res = {c for c in codes if c in otc}
+        print(f"上櫃判斷：{how}，{len(res)} 檔")
+        return res
     try:
-        listed = {str(r.get("公司代號", "")).strip() for r in S._get_json("https://openapi.twse.com.tw/v1/opendata/t187ap03_L")}
-    except Exception as e:  # noqa: BLE001
-        print("上市公司清單抓取失敗，全部看加權指數：", e)
+        cached = set(json.loads(OTC_CACHE.read_text()))
+        print(f"上櫃判斷：網路都抓不到，用上次存的清單（{len(cached)} 檔）")
+        return {c for c in codes if c in cached}
+    except Exception:  # noqa: BLE001
+        print("上櫃判斷：全部失敗，全部看加權")
         return set()
-    return {c for c in codes if c not in listed and not c.startswith("00")} if len(listed) > 500 else set()
 
 
 def load_stored(syms: list[str] | tuple) -> dict[str, pd.DataFrame]:
