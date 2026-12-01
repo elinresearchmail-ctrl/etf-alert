@@ -1000,7 +1000,8 @@ def mis_quotes(codes: list[str]) -> dict[str, dict]:
                 continue
             out[c] = {"name": m.get("n", ""), "price": z, "open": pos(_num(m.get("o"))), "high": pos(_num(m.get("h"))),
                       "low": pos(_num(m.get("l"))), "prev": pos(_num(m.get("y"))), "vol": _num(m.get("v")) or 0,
-                      "date": m.get("d"), "time": m.get("t"), "ex": m.get("ex")}
+                      "date": m.get("d"), "time": m.get("t"), "ex": m.get("ex"),
+                      "ask": pos(_num(str(m.get("a", "")).split("_")[0]))}  # 最佳賣價：漲停時有它代表還買得到
         time.sleep(1)
     return out
 

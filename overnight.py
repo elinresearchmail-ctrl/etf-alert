@@ -170,7 +170,15 @@ def optimize():
         lines.append("最接近的組合（未過關）：")
     for r in shown:
         good = r["test"]["n"] >= min_test and r["test"]["exp"] >= min_exp and r["test"]["win"] >= min_win
-        lines += [f"{'✅' if good else '❌'} {label(r['p'])}", f"   訓練 {fmt(r['train'])}", f"   驗證 {fmt(r['test'])}"]
+        if not ok:
+            why = [w for w, bad in (("訓練期筆數不足", r["train"]["n"] < min_train),
+                                    (f"訓練期每筆賺不到 {min_exp:.1%}", r["train"]["exp"] < min_exp),
+                                    (f"訓練期勝率低於 {min_win:.0%}", r["train"]["win"] < min_win)) if bad]
+            mark = "✖"
+            tail = f"（{'、'.join(why)}）" if why else ""
+        else:
+            mark, tail = ("✅" if good else "❌"), ""
+        lines += [f"{mark} {label(r['p'])}{tail}", f"   訓練 {fmt(r['train'])}", f"   驗證 {fmt(r['test'])}"]
     if best:
         lines += [f"🏆 採用：{label(best['p'])}", f"   訓練 {fmt(best['train'])}", f"   驗證 {fmt(best['test'])}",
                   "", "✅ 每天 13:20 發隔日沖候選，隔天開盤後發出場結果"]
@@ -235,14 +243,15 @@ def live_pick(mis_quotes, mret, send, mret_otc=None) -> int:
         near = (x["high"] - price) / rng if rng > 0 else 0
         vr = x["vol"] * 1000 / avg5 if avg5 else 0
         up_px, _ = D.limit_prices(prev)
-        locked = price >= up_px
+        at_limit = price >= up_px
+        locked = at_limit and not (x.get("ask") and x["ask"] <= up_px)  # 漲停但還有賣單＝沒鎖死，買得到
         if ret < p["up"] or near > p["near"] or vr < p["vol"] or price < 10:
             continue
-        if p["limit"] == "exclude" and locked:
-            continue
+        if locked:
+            continue  # 漲停鎖死（委賣掛光）收盤排不到，一律不發；漲停但還有賣單的照常
         if p["mkt"] == "up" and not (otc_up if x.get("ex") == "otc" else tse_up):
             continue  # 所屬大盤沒收紅
-        cand.append((price * x["vol"], c, x, ret, vr, locked))
+        cand.append((price * x["vol"], c, x, ret, vr, at_limit))
     cand.sort(reverse=True)
     picks = cand[:MAX_PER_DAY]
     BOOK.parent.mkdir(exist_ok=True)
@@ -254,7 +263,7 @@ def live_pick(mis_quotes, mret, send, mret_otc=None) -> int:
         return 0
     lines = ["🌙 隔日沖候選（13:20）｜收盤前 13:25–13:30 買進", label(p), ""]
     for _, c, x, ret, vr, locked in picks:
-        lines.append(f"🟥 {c} {x['name']} {x['price']:g}（{ret:+.2%}｜量 {vr:.1f} 倍{'｜漲停' if locked else ''}）")
+        lines.append(f"🟥 {c} {x['name']} {x['price']:g}（{ret:+.2%}｜量 {vr:.1f} 倍{'｜漲停未鎖死，還有賣單' if locked else ''}）")
     lines += ["", f"{'明天開盤賣' if p['exit'] == 'open' else '明天收盤前賣'}｜僅為規則訊號，不構成投資建議"]
     send("\n".join(lines))
     return len(picks)
