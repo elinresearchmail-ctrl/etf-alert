@@ -44,9 +44,19 @@ LAST_ENTRY = (13, 0)                    # 13:00 以後不再進新單（離平�
 MAX_STOP = float(os.environ.get("DT_MAX_STOP", "0.03"))  # 當沖停損上限 3%（離進場價最多 3%）
 
 
-def cap_stop(entry: float, stop: float, side: int) -> float:
-    """停損距離最多 3%。"""
-    return max(stop, entry * (1 - MAX_STOP)) if side == 1 else min(stop, entry * (1 + MAX_STOP))
+STOP_CAP = {"DIP": float(os.environ.get("DT_DIP_STOP", "0.045"))}  # 個別策略的停損上限（拉回做多要給低點空間）
+SIZE = {"DIP": 130000}                    # 建議部位：停損寬的策略部位小一點，讓每筆最大虧損差不多
+BASE_SIZE = 200000                        # 其他策略每筆 20 萬
+
+
+def stop_cap(strat: str | None) -> float:
+    return STOP_CAP.get(strat or "", MAX_STOP)
+
+
+def cap_stop(entry: float, stop: float, side: int, strat: str | None = None) -> float:
+    """停損距離上限：一般 3%，拉回做多 4.5%。"""
+    m = stop_cap(strat)
+    return max(stop, entry * (1 - m)) if side == 1 else min(stop, entry * (1 + m))
 PARAMS_FILE = S.ROOT / "daytrade_params.json"
 STATE_FILE = S.ROOT / "daytrade_state.json"
 JOURNAL = S.ROOT / "journal" / "daytrade.csv"   # 每筆當沖訊號的實際結果（盤後報告、週報用）
@@ -539,7 +549,7 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
             return None  # 碰過漲停不空
         if side == 1 and entry >= up_px - tick(up_px):
             return None  # 漲停買不到
-        stop = cap_stop(entry, stop, side)
+        stop = cap_stop(entry, stop, side, strategy)
         stop = min(stop, short_cap(prev_close)) if side == -1 else max(stop, dn_px)
         stop, target = fit_levels(prev_close, side, stop, target or None)
         if abs(stop / entry - 1) < MIN_STOP:
@@ -807,7 +817,8 @@ def optimize():
         ok = [r for r in rows if r["train"]["n"] >= min_train and r["train"]["exp"] >= min_exp and r["train"]["win"] >= min_win]
         # 勝率高的優先；成績一樣時，選條件比較少的（越簡單越不容易是湊出來的）
         simple = lambda prm: sum(prm.get(k) is not None for k in ("mkt", "ext", "kbar"))  # noqa: E731
-        ok.sort(key=lambda r: (-round(r["train"]["win"], 2), -round(r["train"]["exp"], 4), simple(r["prm"])))
+        # 勝率差 5 個百分點以內算差不多，改比每筆賺多少；再一樣就選條件少的
+        ok.sort(key=lambda r: (-int(r["train"]["win"] * 20), -round(r["train"]["exp"], 4), simple(r["prm"])))
         best = next((r for r in ok if r["test"]["n"] >= min_test and r["test"]["exp"] >= min_exp
                      and r["test"]["win"] >= min_win), None)
         lines += ["", f"【{NAMES[strat]}】{len(rows)} 組，訓練期過關 {len(ok)} 組"]
@@ -1172,7 +1183,7 @@ class Live:
         if side == 1 and price >= up - tick(up):
             print(f"略過 {name}：漲停/貼近漲停，不追")
             return
-        stop = cap_stop(price, stop, side)
+        stop = cap_stop(price, stop, side, strat)
         stop = min(stop, short_cap(s["prev"])) if side == -1 else max(stop, dn)
         stop, target = fit_levels(s["prev"], side, stop, target)
         if target is not None and ((side == 1 and target <= price) or (side == -1 and target >= price)):
@@ -1187,11 +1198,13 @@ class Live:
                                 "vwap_exit": vwap_exit if vwap_exit is not None else
                                 (strat in ("LEAD", "MOMO") and self.enabled[strat]["exit"] == "vwap")}
         arrow = "🟥 做多" if side == 1 else "🟩 放空"
+        size = SIZE.get(strat, BASE_SIZE)
         msg = [f"⚡ 當沖訊號｜{NAMES[strat]}", f"{arrow} {name} @ {price:.2f}", f"停損 {stop:.2f}"]
         if target:
             msg.append(f"停利 {target:.2f}")
         if note:
             msg.append(note)
+        msg.append(f"建議部位約 {size / 1e4:g} 萬（停損最多虧約 {size * abs(stop / price - 1):,.0f} 元）")
         msg.append("13:15 前一律平倉｜僅為規則訊號，不構成投資建議")
         send("\n".join(msg))
 
@@ -1304,7 +1317,7 @@ def live():
                          if on_pending else [])
                       + [f"🌏 費半昨晚 {bot.us:+.2%}" if bot.us is not None else "🌏 費半：抓不到",
                          "🌏 目前 " + ("｜".join(f"{GLOBAL_LIVE[k]} {v:+.2%}" for k, v in each.items()) or "抓不到"),
-                         f"停損最多 {MAX_STOP:.0%}｜漲停或碰過漲停的股票不放空｜大盤紅盤又在創高時不放空（可做多）｜空單停損最高：今天漲幅 +{SHORT_STOP_MAX:.0%}",
+                         f"停損最多 {MAX_STOP:.0%}（拉回做多 {stop_cap('DIP'):.1%}）｜漲停或碰過漲停的股票不放空｜大盤紅盤又在創高時不放空（可做多）｜空單停損最高：今天漲幅 +{SHORT_STOP_MAX:.0%}",
                          "訊號出現才會通知，沒訊號代表條件沒到"]))
     bot.save(status_sent)
     sent = lambda text: S.send_telegram(text)  # noqa: E731  發給所有訂閱者

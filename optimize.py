@@ -138,7 +138,7 @@ def main():
         ok = [r for r in res if r["train"]["n"] >= MIN_TRADES_TRAIN and r["train"]["exp"] > 0
               and r["train"]["win"] >= MIN_WIN]
         simple = lambda v: sum(bool(v.get(k)) for k in ("MA_ALIGN", "MA_ALIGN_SHORT", "PULL_ALIGN"))  # noqa: E731
-        ok.sort(key=lambda r: (-round(r["train"]["win"], 2), -round(r["train"]["exp"], 4), simple(r["v"])))
+        ok.sort(key=lambda r: (-int(r["train"]["win"] * 20), -round(r["train"]["exp"], 4), simple(r["v"])))  # 勝率差 5% 內比報酬
         chosen = next((r for r in ok if r["test"]["n"] >= MIN_TRADES_TEST and r["test"]["exp"] > 0
                        and r["test"]["win"] >= MIN_WIN), None)
         return ok, chosen

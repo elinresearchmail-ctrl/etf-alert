@@ -139,7 +139,7 @@ def optimize():
         rows.append({"p": p, "train": stats(backtest(F, p, train, iu)), "test": stats(backtest(F, p, test, iu))})
     ok = [r for r in rows if r["train"]["n"] >= min_train and r["train"]["exp"] >= min_exp and r["train"]["win"] >= min_win]
     simple = lambda p: (p["mkt"] is not None) + (p["limit"] == "exclude")  # noqa: E731
-    ok.sort(key=lambda r: (-round(r["train"]["win"], 2), -round(r["train"]["exp"], 4), simple(r["p"])))
+    ok.sort(key=lambda r: (-int(r["train"]["win"] * 20), -round(r["train"]["exp"], 4), simple(r["p"])))  # 勝率差 5% 內比報酬
     best = next((r for r in ok if r["test"]["n"] >= min_test and r["test"]["exp"] >= min_exp
                  and r["test"]["win"] >= min_win), None)
     d0, d1, d2 = F["ret"].index[25], F["ret"].index[split], F["ret"].index[n - 1]

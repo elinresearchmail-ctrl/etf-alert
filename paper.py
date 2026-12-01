@@ -192,6 +192,11 @@ def _stats(rets: list[float]) -> str:
     return f"{len(rets)} 筆｜勝率 {len(w) / len(rets):.0%}｜每筆 {sum(rets) / len(rets):+.2%}｜盈虧比 {pay}"
 
 
+def dt_size(strategy_name: str) -> float:
+    """當沖每筆試算金額：拉回做多 13 萬（停損 4.5%），其他 20 萬。"""
+    return 130000 if "拉回" in str(strategy_name) else DT_SIZE
+
+
 def daily_report(today: date, events: list, p, i: int, nm, official_ok: bool) -> str:
     lines = [f"📒 今日實測成績 {today:%m/%d}"]
     dt = [r for r in _read_csv(DAYTRADE) if r["日期"] == str(today)]
@@ -201,7 +206,8 @@ def daily_report(today: date, events: list, p, i: int, nm, official_ok: bool) ->
         for r in dt:
             lines.append(f"{'✅' if float(r['扣成本報酬']) > 0 else '⛔'} {r['策略']}｜{r['方向']} {r['代號']} {r['名稱']}"
                          f" {r['進場價']}→{r['出場價']}（{r['進場時間']}–{r['出場時間']}）{float(r['扣成本報酬']):+.2%}｜{r['原因']}")
-        lines.append(f"合計：{_stats(rets)}｜每筆 {DT_SIZE / 1e4:g} 萬試算 {sum(rets) * DT_SIZE:+,.0f} 元")
+        pnl = sum(float(r["扣成本報酬"]) * dt_size(r["策略"]) for r in dt)
+        lines.append(f"合計：{_stats(rets)}｜照建議部位試算 {pnl:+,.0f} 元")
     else:
         lines.append("今天沒有當沖交易")
     on = [r for r in _read_csv(OVERNIGHT) if r["賣出日"] == str(today)]
@@ -273,7 +279,8 @@ def weekly_report(today: date) -> str:
     lines += ["", "⚡【當沖】"]
     if dt:
         rets = [float(r["扣成本報酬"]) for r in dt]
-        lines.append(f"全部：{_stats(rets)}｜每筆 {DT_SIZE / 1e4:g} 萬試算 {sum(rets) * DT_SIZE:+,.0f} 元")
+        pnl = sum(float(r["扣成本報酬"]) * dt_size(r["策略"]) for r in dt)
+        lines.append(f"全部：{_stats(rets)}｜照建議部位試算 {pnl:+,.0f} 元")
         for k in sorted({r["策略"] for r in dt}):
             rr = [float(r["扣成本報酬"]) for r in dt if r["策略"] == k]
             lines.append(f"  {k}：{_stats(rr)}")
