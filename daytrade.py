@@ -136,7 +136,8 @@ GRIDS = {
 }
 NAMES = {"ORB": "開盤區間突破", "LEAD": "強勢龍頭追價", "FADE": "翻黑空（衝高回落）", "FADE2": "急殺空（衝高回落）",
          "MOMO": "強勢股順勢做多",
-         "DIP": "紅盤拉回轉強做多"}
+         "DIP": "紅盤拉回轉強做多", "FADE_ALL": "翻黑空（不限族群備援）"}
+BASE_STRAT = {"FADE_ALL": "FADE"}  # 備援版用同一套規則，只是參數不同
 TOP_N = int(os.environ.get("DT_TOP_N", "100"))   # 每天成交值前 N 大納入股票池
 
 
@@ -597,6 +598,7 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
                  detail: dict | None = None):
     """arr：一檔股票一天的 5 分 K 陣列；mkt：{(時,分): 指數漲跌幅}；hot：前一天成交值前 N 大。
     回傳 (方向, 報酬率含成本) 或 None。"""
+    strategy = BASE_STRAT.get(strategy, strategy)
     if not prev_close:
         return None
     t, o, h, l, c, v, vwap, exit_i, hmax, lmin = arr
@@ -847,6 +849,7 @@ EXT_LABEL = {None: "", "us": "｜看費半", "us+asia": "｜看費半＋即時�
 
 
 def label(strategy, prm):
+    strategy = BASE_STRAT.get(strategy, strategy)
     return _label2(strategy, prm) + EXT_LABEL[prm.get("ext")] + K_LABEL[prm.get("kbar")]
 
 
@@ -1003,6 +1006,17 @@ def optimize():
             chosen[strat] = best
             lines += [f"🏆 採用：{label(strat, best['prm'])}",
                       f"   訓練 {fmt(best['train'])}", f"   驗證 {fmt(best['test'])}"]
+            if strat == "FADE" and best["prm"]["only_weak"]:
+                # 採用的只空起跌族群：沒有起跌族群的日子（例如族群剛轉強、大盤卻急殺）會整天沒空單，
+                # 所以另外挑一組「不限族群」的當備援，一樣要訓練、驗證都過關
+                backup = next((r for r in ok if not r["prm"]["only_weak"] and r["test"]["n"] >= min_test
+                               and r["test"]["exp"] >= min_exp and r["test"]["win"] >= min_win), None)
+                if backup:
+                    chosen["FADE_ALL"] = backup
+                    lines += [f"🛟 備援（不限族群，沒有起跌族群時也能空）：{label(strat, backup['prm'])}",
+                              f"   訓練 {fmt(backup['train'])}", f"   驗證 {fmt(backup['test'])}"]
+                else:
+                    lines.append("🛟 備援（不限族群）：沒有組合通過驗證，只空起跌族群")
         else:
             lines.append("⚠️ 沒有組合通過驗證，盤中不發這套策略的訊號")
     old = {}
@@ -1036,6 +1050,8 @@ REPLAY_EXTRA: dict = {  # 對照組：沒啟用的設定也拿來比，看當天
                                         "target": "prevclose", "mkt": "crash2", "ext": None, "kbar": None}),
     "反彈不過高空": ("FADE2", {"gap": 0.03, "trigger": "rise", "only_weak": False, "start": "09:15",
                              "target": "prevclose", "mkt": "bouncefail", "ext": None, "kbar": None}),
+    "翻黑空（不限族群、跳空≥3%、K線型態）": ("FADE", {"gap": 0.03, "trigger": "gap", "only_weak": False, "start": "09:15",
+                                           "target": "prevclose", "mkt": 0.0, "ext": None, "kbar": "pattern"}),
     "急殺空（盤中漲≥2%版）": ("FADE2", {"gap": 0.02, "trigger": "rise", "only_weak": False, "start": "09:15",
                                   "target": "prevclose", "mkt": "crash2", "ext": None, "kbar": "body"}),
 }
@@ -1310,7 +1326,7 @@ class Live:
                     self.open("LEAD", c, 1, s["price"], stop, None, send, name,
                               note="跌破 VWAP 出場" if prm["exit"] == "vwap" else "從高點回落 1.5% 出場")
             # ---- FADE／FADE2（紅盤空：現股當沖先賣；同一檔一天只空一次）
-            for fk in ("FADE", "FADE2"):
+            for fk in ("FADE", "FADE_ALL", "FADE2"):
                 self._fade(fk, c, s, bar, hm, tag, send, name)
             # ---- DIP（紅盤拉回轉強做多）
             prm = self.enabled.get("DIP")
@@ -1345,7 +1361,7 @@ class Live:
 
     def _fade(self, fk, c, s, bar, hm, tag, send, name):
         prm = self.enabled.get(fk)
-        if not prm or ("FADE", c) in self.done or ("FADE2", c) in self.done:
+        if not prm or any((k, c) in self.done for k in ("FADE", "FADE_ALL", "FADE2")):
             return
         if prm["only_weak"] and tag != "weak":
             return
@@ -1358,7 +1374,7 @@ class Live:
                 and self.xok(fk, -1):
             stop = s["high"] * 1.002
             target = s["prev"] if prm["target"] == "prevclose" else s["price"] - 2 * (stop - s["price"])
-            note = "紅盤現股當沖先賣｜" + ("大盤翻黑" if fk == "FADE" else "大盤紅盤急殺")
+            note = "紅盤現股當沖先賣｜" + {"FADE": "大盤翻黑", "FADE_ALL": "大盤翻黑（不限族群備援）"}.get(fk, "大盤紅盤急殺")
             self.open(fk, c, -1, s["price"], stop, target, send, name, note=note)
 
     def open(self, strat, c, side, price, stop, target, send, name, note="", vwap_exit=None):
