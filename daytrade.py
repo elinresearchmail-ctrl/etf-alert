@@ -122,6 +122,11 @@ GRIDS = {
              "start": ["09:05", "09:15"], "target": ["prevclose", "r2"], "mkt": [0.0], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
     "FADE2": {"gap": [0.02, 0.03, 0.05], "trigger": ["gap", "rise"], "only_weak": [True, False],
               "start": ["09:05", "09:15"], "target": ["prevclose", "r2"], "mkt": ["crash", "crash2", "bouncefail"], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
+    # 順勢急殺空（參考 12/02 那種盤）：大盤急殺／翻黑時，空「比大盤弱」而且跌破 VWAP 或開盤 30 分低點的股票，
+    # 停損、停利都用固定百分比（賺賠對稱）；below：可不可以空在平盤以下
+    "FADE3": {"imkt": ["crash", "black"], "rel": [0.01, 0.02], "brk": ["vwap", "orl"], "below": [False, True],
+              "tp": [0.02, 0.03], "sl": [0.02, 0.03], "start": ["09:15", "09:30"], "ext": [None, "us+asia"],
+              "kbar": [None, "body"]},
     "MOMO": {"start": ["09:15", "09:45"], "up": [0.02, 0.04], "mkt": [0.0, 0.005, "swing", "high"], "vol_mult": [1.0, 1.5],
              "exit": ["vwap", "trail1.5"], "mexit": [None, 0.005, 0.01], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
     # 紅盤拉回轉強做多：開高的強勢股拉回跌破 VWAP 後重新站回（大盤創高不能空時，反過來做多）
@@ -131,12 +136,14 @@ GRIDS = {
     # （不用保本：照你的意思維持原本的停損，只把停利放近一點，避免賺過又抱到賠）
     "DIP": {"gap": [0.02, 0.03, 0.05], "start": ["09:15", "09:45"], "exit": ["vwap", "hod", "mid", "p1.5", "p2"],
             "end": ["10:30", "11:30", "13:00"],  # 最晚進場時間：12/01 實測 11:45 後才進場的全部賠
+            # sl：停損——low 今天低點下方（原本，12/02 實測常常 3–4%）、sym 跟停利一樣遠（賺 1.5% 就停利→賠 1.5% 就停損）
+            "sl": ["low", "sym"],
             "mexit": [None], "protect": [None],
-            "mkt": [None, "high", "swing"], "ext": [None, "us", "us+asia"], "kbar": [None, "body", "pattern"]},
+            "mkt": [None, "high"], "ext": [None, "us+asia"], "kbar": [None, "body", "pattern"]},  # 翻黑／急殺一律不做多（固定規則）
 }
 NAMES = {"ORB": "開盤區間突破", "LEAD": "強勢龍頭追價", "FADE": "翻黑空（衝高回落）", "FADE2": "急殺空（衝高回落）",
          "MOMO": "強勢股順勢做多",
-         "DIP": "紅盤拉回轉強做多", "FADE_ALL": "翻黑空（不限族群備援）"}
+         "DIP": "紅盤拉回轉強做多", "FADE_ALL": "翻黑空（不限族群備援）", "FADE3": "順勢急殺空"}
 BASE_STRAT = {"FADE_ALL": "FADE"}  # 備援版用同一套規則，只是參數不同
 TOP_N = int(os.environ.get("DT_TOP_N", "100"))   # 每天成交值前 N 大納入股票池
 
@@ -231,9 +238,10 @@ def load_stored(syms: list[str] | tuple) -> dict[str, pd.DataFrame]:
 
 
 def _merge(stored: dict, fresh: dict) -> dict:
+    # 已存的優先、Yahoo 只補缺的時間點：Yahoo 每次給的 5 分 K 會有小差異，存下來的固定住，回測才不會每跑一次結果都不同
     out = dict(stored)
     for c, df in fresh.items():
-        out[c] = df if c not in out else df.combine_first(out[c]).sort_index()
+        out[c] = df if c not in out else out[c].combine_first(df).sort_index()
     return out
 
 
@@ -279,7 +287,7 @@ def collect():
         g["volume"] = g["volume"].fillna(0).astype("int64")
         if f.exists():
             old = pd.read_csv(f, dtype={"sym": str})
-            g = pd.concat([old, g]).drop_duplicates(subset=["sym", "dt"], keep="last")
+            g = pd.concat([old, g]).drop_duplicates(subset=["sym", "dt"], keep="first")  # 已存的優先，固定住
         else:
             n_new += 1
         g.sort_values(["sym", "dt"]).to_csv(f, index=False, compression="gzip")
@@ -530,6 +538,15 @@ K_LABEL = {None: "", "body": "｜K棒確認（多紅K收高、空黑K收低）",
 NEAR_HIGH = float(os.environ.get("DT_NEAR_HIGH", "0.003"))  # 指數離當日高點 0.3% 內＝還在創高
 
 
+def long_ok(st) -> bool:
+    """固定規則：大盤翻黑、或正在急殺（15 分鐘跌 ≥0.5%，或從高點回落 ≥1% 而且跌破開盤區低點）就不做多。"""
+    if not st or not isinstance(st, tuple):
+        return True
+    r, chg, off_hi = st[0], st[1], st[2]
+    broke = st[4] if len(st) > 4 else True
+    return not (r < 0 or chg <= -JUMP_15M or (off_hi <= -JUMP_HL and broke))
+
+
 def short_ok(st) -> bool:
     """固定規則：加權指數紅盤而且還在當日高點附近（一直創高）就不放空；急殺、翻黑、離高點有距離才可以空。"""
     if not st:
@@ -617,6 +634,8 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
             return None  # 碰過漲停不空
         if side == 1 and entry >= up_px - tick(up_px):
             return None  # 漲停買不到
+        if side == 1 and k > 0 and not long_ok(mret(k - 1)):
+            return None  # 大盤翻黑／急殺不做多
         stop = cap_stop(entry, stop, side, strategy)
         stop = min(stop, short_cap(prev_close)) if side == -1 else max(stop, dn_px)
         stop, target = fit_levels(prev_close, side, stop, target or None)
@@ -717,6 +736,23 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
                 return run_trade(k + 1, -1, stop, max(target, prev_close) if prm["target"] == "prevclose" else target)
         return None
 
+    if strategy == "FADE3":
+        st, en = _hm(prm["start"]), (11, 30)
+        for k in range(1, exit_i):
+            if t[k] < st:
+                continue
+            if t[k] > en:
+                return None
+            m = mret(k)
+            if not fade3_ok(prm, m, c[k] / prev_close - 1, c[k], c[k - 1], vwap[k],
+                            float(np.min(l[:6])) if k >= 6 else None, prev_close) or not xok(k, -1):
+                continue
+            if k + 1 >= len(o) or (not prm["below"] and o[k + 1] < prev_close):
+                return None
+            entry = o[k + 1]
+            return run_trade(k + 1, -1, entry * (1 + prm["sl"]), entry * (1 - prm["tp"]))
+        return None
+
     if strategy == "MOMO":
         if not hot:
             return None
@@ -757,7 +793,8 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
                 tgt = dip_target(prm["exit"], o[k + 1], hmax[k])
                 if tgt is None:
                     return None  # 離今天高點不到 1%，扣掉成本沒什麼賺頭
-                return run_trade(k + 1, 1, stop=lmin[k] * 0.998, target=tgt, mexit=prm.get("mexit"),
+                stp = o[k + 1] * (2 - tgt / o[k + 1]) if prm.get("sl") == "sym" else lmin[k] * 0.998
+                return run_trade(k + 1, 1, stop=stp, target=tgt, mexit=prm.get("mexit"),
                                  protect=prm.get("protect"))
             return run_trade(k + 1, 1, stop=max(lmin[k] * 0.998, vwap[k] * 0.985), target=None, vwap_exit=True,
                              mexit=prm.get("mexit"), protect=prm.get("protect"))
@@ -854,7 +891,7 @@ def label(strategy, prm):
 
 
 def _label2(strategy, prm):
-    if strategy == "MOMO":
+    if strategy in ("MOMO", "FADE3"):
         return _label(strategy, prm)
     if strategy == "ORB" and prm.get("side") == "both" and prm.get("mkt") not in (None, "high"):
         return _label(strategy, prm) + ("｜順大盤（多要紅或急拉、空要黑或急殺）" if prm["mkt"] == "swing"
@@ -888,16 +925,45 @@ def dip_target(mode: str, entry: float, hod: float):
     return entry * (1 + float(mode[1:]) / 100)
 
 
+def fade3_ok(prm, m, ret, close, prev_bar_close, vwap, orl, prev_close) -> bool:
+    """順勢急殺空的進場條件（回測、盤中共用）。m＝大盤狀態 (漲跌幅, 15分變動, 距高, 距低, 破開盤區低點, …)。"""
+    if not m or not isinstance(m, tuple):
+        return False
+    r, chg, off_hi = m[0], m[1], m[2]
+    broke = m[4] if len(m) > 4 else True
+    if prm["imkt"] == "crash":
+        if not ((chg <= -JUMP_15M or off_hi <= -JUMP_HL) and broke):
+            return False
+    elif not (r < 0 and off_hi <= -0.005):
+        return False
+    if ret - r > -prm["rel"]:  # 要比大盤弱 rel 以上
+        return False
+    if prm["brk"] == "vwap":
+        if not (close < vwap and close < prev_bar_close):
+            return False
+    elif orl is None or close >= orl:
+        return False
+    if not prm["below"] and close < prev_close:
+        return False
+    return True
+
+
 def mexit_label(prm) -> str:
     return ((f"｜{protect_text(prm['protect'])}" if prm.get("protect") else "")
             + (f"｜大盤從進場後高點回落{prm['mexit']:.1%}就出" if prm.get("mexit") else ""))
 
 
 def _label(strategy, prm):
+    if strategy == "FADE3":
+        return (f"{prm['start']}–11:30｜大盤{'急殺' if prm['imkt'] == 'crash' else '翻黑而且從高點回落0.5%'}"
+                f"｜比大盤弱≥{prm['rel']:.0%}｜跌破{'VWAP' if prm['brk'] == 'vwap' else '開盤30分低點'}"
+                f"｜{'平盤下也空' if prm['below'] else '只空平盤以上'}｜停利{prm['tp']:.0%}、停損{prm['sl']:.0%}")
     if strategy == "DIP":
         return (f"開盤跳空≥{prm['gap']:.0%}｜{prm['start']}後"
                 + (f"、{prm['end']}前" if prm.get("end") and prm["end"] != "13:00" else "") + "｜跌破VWAP後站回就買"
-                f"｜{DIP_EXIT_NAME.get(prm['exit'], prm['exit'])}{mexit_label(prm)}")
+                f"｜{DIP_EXIT_NAME.get(prm['exit'], prm['exit'])}"
+                + ("｜停損跟停利一樣遠" if prm.get("sl") == "sym" and prm.get("exit") != "vwap" else "")
+                + f"{mexit_label(prm)}")
     if strategy == "MOMO":
         return (f"{prm['start']}後｜漲≥{prm['up']:.0%}｜{mkt_label(prm, 1)}｜量{prm['vol_mult']}x"
                 f"｜{'破VWAP出' if prm['exit'] == 'vwap' else '回落1.5%出'}{mexit_label(prm)}")
@@ -908,6 +974,15 @@ def _label(strategy, prm):
         return f"{prm['start']}後｜{'破VWAP出' if prm['exit'] == 'vwap' else '回落1.5%出'}｜{'只限量能放大族群' if prm['need_hot'] else '不限量能'}"
     return (f"{'開盤跳空' if prm['trigger'] == 'gap' else '盤中漲'}≥{prm['gap']:.0%}｜{'只限起跌族群' if prm['only_weak'] else '不限族群'}"
             f"｜{prm['start']}後｜停利{'回昨收' if prm['target'] == 'prevclose' else '2R'}")
+
+
+MAX_OPEN = int(os.environ.get("DT_MAX_OPEN", "3"))        # 同一套策略最多同時持有幾檔（12/02 一分鐘進 4 檔一起停損）
+MAX_PER_DAY = int(os.environ.get("DT_MAX_PER_DAY", "5"))  # 同一套策略一天最多幾筆
+MIN_PF = float(os.environ.get("DT_MIN_PF", "0.6"))  # 盈虧比門檻：12/02 拉回做多盈虧比 0.55，實盤賺 1.5% 賠 3–4%
+
+
+def pf_ok(st: dict) -> bool:
+    return st.get("payoff", 9.99) >= MIN_PF
 
 
 def optimize():
@@ -961,7 +1036,8 @@ def optimize():
              f"訓練 {train[0]:%m/%d}–{train[-1]:%m/%d}｜驗證 {test[0]:%m/%d}–{test[-1]:%m/%d}",
              f"股票池：族群股＋每天成交值前 {TOP_N} 大｜加權指數 {'有' if index else '缺'}｜櫃買指數 {otc_src}（上櫃 {len(otc_codes)} 檔）｜費半 {'有' if us else '缺'}｜即時國際盤 {'有' if asia else '缺'}",
              f"已扣成本 {COST:.2%}／筆（手續費＋當沖稅 0.15%）；13:15 強制平倉",
-             f"門檻：訓練 ≥{min_train} 筆、驗證 ≥{min_test} 筆；兩段每筆都要賺 ≥{min_exp:.1%}（留給滑價）、勝率都要 ≥{min_win:.0%}"]
+             f"門檻：訓練 ≥{min_train} 筆、驗證 ≥{min_test} 筆；兩段每筆都要賺 ≥{min_exp:.1%}（留給滑價）、勝率都要 ≥{min_win:.0%}、"
+             f"盈虧比都要 ≥{MIN_PF:g}（避免賺小賠大）"]
     chosen, all_res = {}, []
     for strat, grid in GRIDS.items():
         rows = []
@@ -972,7 +1048,8 @@ def optimize():
             rows.append({"strategy": strat, "prm": prm, "train": tr, "test": te})
             print(f"[{strat}] {label(strat, prm)}  訓練 {fmt(tr)}  驗證 {fmt(te)}", flush=True)
         all_res += rows
-        ok = [r for r in rows if r["train"]["n"] >= min_train and r["train"]["exp"] >= min_exp and r["train"]["win"] >= min_win]
+        ok = [r for r in rows if r["train"]["n"] >= min_train and r["train"]["exp"] >= min_exp and r["train"]["win"] >= min_win
+              and pf_ok(r["train"])]
         # 勝率高的優先；成績一樣時，選條件比較少的（越簡單越不容易是湊出來的）
         simple = lambda prm: sum(prm.get(k) is not None for k in ("mkt", "ext", "kbar"))  # noqa: E731
         # 跟最高勝率差 5 個百分點以內的算同一級，同級比每筆賺多少；再一樣就選條件少的
@@ -982,7 +1059,7 @@ def optimize():
         ok.sort(key=lambda r: (0 if band(r) else 1, 0 if band(r) else -int(r["train"]["win"] * 20),
                                -round(r["train"]["exp"], 4), simple(r["prm"])))
         best = next((r for r in ok if r["test"]["n"] >= min_test and r["test"]["exp"] >= min_exp
-                     and r["test"]["win"] >= min_win), None)
+                     and r["test"]["win"] >= min_win and pf_ok(r["test"])), None)
         lines += ["", f"【{NAMES[strat]}】{len(rows)} 組，訓練期過關 {len(ok)} 組"]
         if not ok:  # 沒過關也列出最接近的 3 組，看是筆數不夠還是虧錢
             near = sorted(rows, key=lambda r: -r["train"]["exp"] if r["train"]["n"] else 9)[:3]
@@ -1000,7 +1077,7 @@ def optimize():
             if len(shown) >= 3:
                 break
         for r in shown:
-            good = r["test"]["n"] >= min_test and r["test"]["exp"] >= min_exp and r["test"]["win"] >= min_win
+            good = r["test"]["n"] >= min_test and r["test"]["exp"] >= min_exp and r["test"]["win"] >= min_win and pf_ok(r["test"])
             lines += [f"{'✅' if good else '❌'} {label(strat, r['prm'])}", f"   訓練 {fmt(r['train'])}", f"   驗證 {fmt(r['test'])}"]
         if best:
             chosen[strat] = best
@@ -1010,7 +1087,7 @@ def optimize():
                 # 採用的只空起跌族群：沒有起跌族群的日子（例如族群剛轉強、大盤卻急殺）會整天沒空單，
                 # 所以另外挑一組「不限族群」的當備援，一樣要訓練、驗證都過關
                 backup = next((r for r in ok if not r["prm"]["only_weak"] and r["test"]["n"] >= min_test
-                               and r["test"]["exp"] >= min_exp and r["test"]["win"] >= min_win), None)
+                               and r["test"]["exp"] >= min_exp and r["test"]["win"] >= min_win and pf_ok(r["test"])), None)
                 if backup:
                     chosen["FADE_ALL"] = backup
                     lines += [f"🛟 備援（不限族群，沒有起跌族群時也能空）：{label(strat, backup['prm'])}",
@@ -1052,6 +1129,9 @@ REPLAY_EXTRA: dict = {  # 對照組：沒啟用的設定也拿來比，看當天
                              "target": "prevclose", "mkt": "bouncefail", "ext": None, "kbar": None}),
     "翻黑空（不限族群、跳空≥3%、K線型態）": ("FADE", {"gap": 0.03, "trigger": "gap", "only_weak": False, "start": "09:15",
                                            "target": "prevclose", "mkt": 0.0, "ext": None, "kbar": "pattern"}),
+    "順勢急殺空（大盤急殺、比大盤弱1%、破VWAP、平盤下也空、停利停損2%）": (
+        "FADE3", {"imkt": "crash", "rel": 0.01, "brk": "vwap", "below": True, "tp": 0.02, "sl": 0.02, "start": "09:15",
+                  "ext": None, "kbar": None}),
     "急殺空（盤中漲≥2%版）": ("FADE2", {"gap": 0.02, "trigger": "rise", "only_weak": False, "start": "09:15",
                                   "target": "prevclose", "mkt": "crash2", "ext": None, "kbar": "body"}),
 }
@@ -1328,6 +1408,20 @@ class Live:
             # ---- FADE／FADE2（紅盤空：現股當沖先賣；同一檔一天只空一次）
             for fk in ("FADE", "FADE_ALL", "FADE2"):
                 self._fade(fk, c, s, bar, hm, tag, send, name)
+            # ---- FADE3（順勢急殺空）
+            prm = self.enabled.get("FADE3")
+            if prm and not any((k, c) in self.done for k in ("FADE", "FADE_ALL", "FADE2", "FADE3")) \
+                    and _hm(prm["start"]) <= hm <= (11, 30) and s.get("prev"):
+                bars = s.get("bars") or []
+                early = [b["low"] for b in bars if (b["t"].hour, b["t"].minute) < (9, 30)]
+                orl = min(early) if early and hm >= (9, 30) else None
+                pbc = bars[-2]["close"] if len(bars) > 1 else bar["open"]
+                if fade3_ok(prm, self.mret, s["price"] / s["prev"] - 1, bar["close"], pbc, s["vwap"], orl, s["prev"]) \
+                        and (prm["below"] or s["price"] >= s["prev"]) and self.xok("FADE3", -1):
+                    px = s["price"]
+                    self.open("FADE3", c, -1, px, px * (1 + prm["sl"]), px * (1 - prm["tp"]), send, name,
+                              note=f"大盤{'急殺' if prm['imkt'] == 'crash' else '翻黑'}｜比大盤弱、跌破"
+                                   f"{'VWAP' if prm['brk'] == 'vwap' else '開盤30分低點'}｜現股當沖先賣")
             # ---- DIP（紅盤拉回轉強做多）
             prm = self.enabled.get("DIP")
             if prm and ("DIP", c) not in self.done and s.get("open") and s["open"] >= s["prev"] * (1 + prm["gap"]):
@@ -1340,7 +1434,8 @@ class Live:
                         if prm["exit"] != "vwap":
                             tgt = dip_target(prm["exit"], s["price"], s["high"])
                             if tgt is not None:
-                                self.open("DIP", c, 1, s["price"], s["low"] * 0.998, tgt, send, name,
+                                stp = s["price"] * (2 - tgt / s["price"]) if prm.get("sl") == "sym" else s["low"] * 0.998
+                                self.open("DIP", c, 1, s["price"], stp, tgt, send, name,
                                           note=f"拉回後站回 VWAP｜停利＝{DIP_EXIT_NAME[prm['exit']]}")
                         else:
                             self.open("DIP", c, 1, s["price"], max(s["low"] * 0.998, s["vwap"] * 0.985), None, send, name,
@@ -1379,6 +1474,15 @@ class Live:
 
     def open(self, strat, c, side, price, stop, target, send, name, note="", vwap_exit=None):
         s = self.st[c]
+        if side == 1 and not long_ok(self.mret):
+            print(f"略過 {name}：大盤翻黑／急殺，不做多")
+            return
+        if sum(1 for k in self.pos if k[0] == strat) >= MAX_OPEN:
+            print(f"略過 {name}：{NAMES.get(strat, strat)} 已同時持有 {MAX_OPEN} 檔")
+            return
+        if sum(1 for k in self.done if k[0] == strat) >= MAX_PER_DAY:
+            print(f"略過 {name}：{NAMES.get(strat, strat)} 今天已經做 {MAX_PER_DAY} 筆")
+            return
         up, dn = limit_prices(s["prev"])
         if side == -1 and (price >= up - tick(up) or (s.get("high") or 0) >= up):
             print(f"略過 {name}：今天碰過漲停，不放空")
@@ -1486,6 +1590,29 @@ class Live:
                 except Exception as e:  # noqa: BLE001
                     print("寫入當沖紀錄失敗：", e)
                 del self.pos[key]
+
+
+def dt_summary(send):
+    """13:15 平倉後直接發今天的當沖小結（不靠盤後讀 GitHub 上的紀錄，存檔失敗也不會漏）。"""
+    import csv
+    today = datetime.now(TPE).strftime("%Y-%m-%d")
+    rows = []
+    if JOURNAL.exists():
+        with JOURNAL.open(encoding="utf-8") as f:
+            rows = [r for r in csv.DictReader(f) if r.get("日期") == today]
+    if not rows:
+        send("📋 今日當沖小結：今天沒有當沖交易")
+        return
+    rets = [float(r["扣成本報酬"]) for r in rows]
+    size = lambda r: SIZE.get(next((k for k, v in NAMES.items() if v == r["策略"]), ""), BASE_SIZE)  # noqa: E731
+    lines = [f"📋 今日當沖小結 {today[5:].replace('-', '/')}"]
+    for r in rows:
+        lines.append(f"{'✅' if float(r['扣成本報酬']) > 0 else '⛔'} {r['策略']}｜{r['方向']} {r['代號']} {r['名稱']}"
+                     f" {r['進場價']}→{r['出場價']}（{r['進場時間']}–{r['出場時間']}）{float(r['扣成本報酬']):+.2%}｜{r['原因']}")
+    win = sum(x > 0 for x in rets) / len(rets)
+    pnl = sum(float(r["扣成本報酬"]) * size(r) for r in rows)
+    lines.append(f"合計 {len(rets)} 筆｜勝率 {win:.0%}｜每筆 {np.mean(rets):+.2%}｜照建議部位試算 {pnl:+,.0f} 元")
+    send("\n".join(lines))
 
 
 SWING_AT, SWING_UNTIL = (8, 50), (9, 30)  # 波段多方開盤前提醒：08:50 發，09:30 以後才啟動就不發了
@@ -1673,6 +1800,10 @@ def live():
         except Exception as e:  # noqa: BLE001  單次出錯不中斷整天
             print("loop error:", repr(e))
         if (now.hour, now.minute) >= EXIT_HHMM and not on_pending:
+            try:
+                dt_summary(sent)
+            except Exception as e:  # noqa: BLE001
+                print("當沖小結失敗：", repr(e))
             if on_p:  # 隔日沖：等到 13:20 挑股
                 while (datetime.now(TPE).hour, datetime.now(TPE).minute) < (13, 20):
                     time.sleep(20)
