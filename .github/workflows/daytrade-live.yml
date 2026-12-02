@@ -30,12 +30,34 @@ jobs:
       - run: pip install -q pandas numpy pyyaml yfinance cryptography
       - id: day
         run: echo "d=$(TZ=Asia/Taipei date +%Y%m%d)" >> "$GITHUB_OUTPUT"
+      - name: 隔日沖持股備份（GitHub 存檔失敗時，隔天還找得到昨天買了什麼）
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/onbook
+          key: on-book-${{ github.run_id }}
+          restore-keys: on-book-
+      - name: 用比較新的隔日沖持股
+        run: |
+          [ -f /tmp/onbook/overnight_book.json ] || exit 0
+          python - <<'PY'
+          import json, pathlib
+          a = pathlib.Path("/tmp/onbook/overnight_book.json"); b = pathlib.Path("journal/overnight_book.json")
+          ja = json.loads(a.read_text(encoding="utf-8"))
+          jb = json.loads(b.read_text(encoding="utf-8")) if b.exists() else {}
+          da, db = str(ja.get("date", "")), str(jb.get("date", ""))
+          # 備份比較新（GitHub 上的沒存到），或同一天但備份已經賣出、GitHub 上的還沒記到 → 用備份
+          if da > db or (da == db and ja.get("done") and not jb.get("done")):
+              b.parent.mkdir(exist_ok=True)
+              b.write_text(a.read_text(encoding="utf-8"), encoding="utf-8")
+              print("用備份的隔日沖持股：", da)
+          PY
       - uses: actions/cache/restore@v4
         with:
           path: daytrade_state.json
           key: dt-state-${{ steps.day.outputs.d }}-${{ github.run_id }}
           restore-keys: dt-state-${{ steps.day.outputs.d }}-
       - name: Live
+        id: live
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.ARB_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.ARB_CHAT_ID }}
@@ -45,12 +67,21 @@ jobs:
           if [ "$DOW" -gt 5 ] || [ "$((10#$HM))" -lt 730 ] || [ "$((10#$HM))" -ge 1315 ]; then
             echo "不在盤中時段，結束"; exit 0
           fi
+          echo "ran=1" >> "$GITHUB_OUTPUT"   # 真的有跑盤中程式（排隊後直接結束的不算），之後才備份隔日沖持股
           python daytrade.py live
       - if: always() && hashFiles('daytrade_state.json') != ''
         uses: actions/cache/save@v4
         with:
           path: daytrade_state.json
           key: dt-state-${{ steps.day.outputs.d }}-${{ github.run_id }}
+      - name: 備份隔日沖持股
+        if: always() && steps.live.outputs.ran == '1' && hashFiles('journal/overnight_book.json') != ''
+        run: mkdir -p /tmp/onbook && cp journal/overnight_book.json /tmp/onbook/
+      - if: always() && steps.live.outputs.ran == '1' && hashFiles('journal/overnight_book.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/onbook
+          key: on-book-${{ github.run_id }}
       - name: 儲存當沖／隔日沖實測紀錄
         if: always()
         run: |
@@ -61,13 +92,14 @@ jobs:
           ls /tmp/j | grep -q . || exit 0
           git config user.name "etf-alert-bot"
           git config user.email "etf-alert-bot@users.noreply.github.com"
-          for n in 1 2 3; do
+          for n in 1 2 3 4 5 6 7 8; do  # 其他排程同時在存檔時會衝突，多試幾次、每次隔幾秒到十幾秒
             git fetch -q origin main
             git reset -q --hard origin/main
             mkdir -p journal && cp /tmp/j/* journal/
             git add journal
             git diff --cached --quiet && break
             git commit -q -m "update daytrade / overnight journal"
-            git push -q origin HEAD:main && break
-            sleep 5
+            git push -q origin HEAD:main && { echo "存檔成功"; break; }
+            echo "存檔第 $n 次失敗，重試"
+            sleep $((5 + RANDOM % 15))
           done
