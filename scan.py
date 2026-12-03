@@ -148,6 +148,21 @@ def main():
     except Exception as e:  # noqa: BLE001
         print("強勢股追蹤失敗：", repr(e))
 
+    # ---- 全市場強勢股雷達（成交值前 300 大）
+    try:
+        import daytrade as D
+        import strong_watch as SW
+        watch = SW.watch_codes()
+        uni = sorted((set(D.top_value_codes(SW.RADAR_N)) | watch))
+        rh = S.fetch_history(uni, "1y", adjust=False)
+        if day is not None and day.date() == today:
+            rh = S.merge_today(rh, day, official)
+        msg = SW.radar(rh, SW.stock_names(), f"{last:%m/%d}", watch)
+        if msg:
+            S.send_telegram(msg, only_owner=False)
+    except Exception as e:  # noqa: BLE001
+        print("強勢股雷達失敗：", repr(e))
+
 
 if __name__ == "__main__":
     main()

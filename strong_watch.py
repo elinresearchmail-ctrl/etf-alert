@@ -116,3 +116,127 @@ def report(hist: dict[str, pd.DataFrame], day_label: str) -> str | None:
         lines += [f"  {c} {n}［{g}］{fmt(r['close'])}（{r['chg']:+.1%}）｜{'、'.join(r['weak'])}" for g, c, n, r in weak]
     lines += ["", "清單在 strong_watch.yaml｜僅為規則整理，不構成投資建議"]
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- 全市場強勢股雷達
+RADAR_N = 300   # 掃成交值前幾大
+RADAR_SHOW = 25  # 最多列幾檔
+
+
+def stock_names() -> dict[str, str]:
+    import sector_strategy as S
+    names = {}
+    for url, kc, kn in (("https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL", "Code", "Name"),
+                        ("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes",
+                         "SecuritiesCompanyCode", "CompanyName")):
+        try:
+            for r in S._get_json(url) or []:
+                c, n = str(r.get(kc, "")).strip(), str(r.get(kn, "")).strip()
+                if c and n:
+                    names[c] = n
+        except Exception as e:  # noqa: BLE001
+            print("股名抓取失敗：", url, e)
+    for _, c, n in load():
+        names.setdefault(c, n)
+    return names
+
+
+def radar_one(df: pd.DataFrame) -> dict | None:
+    """強勢股指標：創新高／接近新高、站上5、10日線、多頭排列、月線上揚、量增、20日強度。"""
+    if df is None or len(df) < 65:
+        return None
+    c, h, v = df["close"], df["high"], df["volume"]
+    C, P = float(c.iloc[-1]), float(c.iloc[-2])
+    ma = {n: c.rolling(n).mean() for n in (5, 10, 20, 60)}
+    m5, m10, m20, m60 = (float(ma[n].iloc[-1]) for n in (5, 10, 20, 60))
+    pm5, pm10 = float(ma[5].iloc[-2]), float(ma[10].iloc[-2])
+    hi_y = float(h.iloc[-251:-1].max()) if len(h) > 30 else np.nan  # 前一天為止的一年高點
+    hi60 = float(h.iloc[-61:-1].max())
+    vr = float(v.iloc[-1] / v.iloc[-6:-1].mean()) if v.iloc[-6:-1].mean() > 0 else 0.0
+    r20 = C / float(c.iloc[-21]) - 1
+    tags, score = [], 0
+    if C >= hi_y:
+        tags.append("創一年新高"); score += 3
+    elif C >= hi60:
+        tags.append("創60日新高"); score += 2
+    elif C >= hi60 * 0.97:
+        tags.append(f"離60日高 {C / hi60 - 1:+.1%}"); score += 1
+    above5, above10 = C > m5, C > m10
+    if above5 and above10:
+        score += 1
+        if not (P > pm5 and P > pm10):
+            tags.append("剛站上5、10日線"); score += 1
+        else:
+            tags.append("站上5、10日線")
+    elif above5:
+        tags.append("站上5日線")
+    if C > m5 > m10 > m20 > m60:
+        tags.append("多頭排列"); score += 2
+    if m20 > float(ma[20].iloc[-6]):
+        score += 1  # 月線上揚
+    if vr >= 1.5 and C > P:
+        tags.append(f"價漲量增{vr:.1f}倍"); score += 1
+    if C / P - 1 >= 0.095:
+        tags.append("漲停")
+    if not (above5 or above10):
+        return None  # 只列站上5日或10日線的
+    return {"close": C, "chg": C / P - 1, "r20": r20, "score": score, "tags": tags, "bias": C / m20 - 1}
+
+
+def radar(hist: dict, names: dict, day_label: str, watch: set) -> str | None:
+    rows = []
+    for code, df in hist.items():
+        try:
+            r = radar_one(df)
+        except Exception:  # noqa: BLE001
+            r = None
+        if r:
+            rows.append((code, r))
+    if not rows:
+        return None
+    allrows, rows = rows, [x for x in rows if x[1]["score"] >= 4]
+    if not rows:
+        rows = allrows[:0]
+    # 20 日強度排前 20% 的多加 1 分
+    cut = np.percentile([r["r20"] for _, r in rows], 80)
+    for _, r in rows:
+        if r["r20"] >= cut:
+            r["score"] += 1
+            r["tags"].append(f"20日強度前20%（{r['r20']:+.0%}）")
+    rows.sort(key=lambda x: (-x[1]["score"], -x[1]["r20"]))
+    fmt = lambda x: f"{x:.2f}".rstrip("0").rstrip(".")  # noqa: E731
+    newhi = [x for x in rows if any("新高" in t or "離60日高" in t for t in x[1]["tags"])]
+    fresh = [x for x in rows if "剛站上5、10日線" in x[1]["tags"] and x not in newhi]
+    lines = [f"🔭 全市場強勢股雷達 {day_label}｜成交值前 {RADAR_N} 大：站上5日或10日線 {len(allrows)} 檔，"
+             f"強勢分數≥4 的 {len(rows)} 檔"]
+
+    def line(code, r):
+        star = "⭐" if code in watch else ""
+        warn = "｜⚠️乖離大" if r["bias"] >= 0.2 else ""
+        return (f"  {star}{code} {names.get(code, '')} {fmt(r['close'])}（{r['chg']:+.1%}）"
+                f"｜{r['score']}分｜{'、'.join(r['tags'])}{warn}")
+
+    if newhi:
+        lines += ["", "🏔 創新高／接近新高"] + [line(c, r) for c, r in newhi[:15]]
+    if fresh:
+        lines += ["", "🚀 剛站上5、10日線"] + [line(c, r) for c, r in fresh[:10]]
+    rest = [x for x in rows if x not in newhi and x not in fresh]
+    if rest:
+        lines += ["", "💪 其他強勢（多頭排列、量增）"] + [line(c, r) for c, r in rest[:max(0, RADAR_SHOW - 15)]]
+    shown = {c for c, _ in newhi[:15] + fresh[:10] + rest[:max(0, RADAR_SHOW - 15)]}
+    others = [(c, r) for c, r in sorted(allrows, key=lambda x: -x[1]["r20"]) if c not in shown]
+    if others:
+        head = f"📋 其他站上5日或10日線（{len(others)} 檔，依20日漲幅）"
+        body, size = [], len("\n".join(lines)) + len(head) + 400
+        for c, r in others:
+            item = f"{c}{names.get(c, '')}{'⭐' if c in watch else ''}"
+            if size + len(item) + 1 > 3800:  # Telegram 一則上限 4096 字
+                body.append(f"…另外 {len(others) - len(body)} 檔")
+                break
+            body.append(item)
+            size += len(item) + 1
+        lines += ["", head, "、".join(body)]
+    lines += ["", "⭐＝在你的強勢股追蹤清單｜分數：創一年新高+3、60日新高+2、接近+1、站上5/10日線+1、剛站上+1、"
+                  "多頭排列+2、月線上揚+1、價漲量增+1、20日強度前20%+1",
+              "僅為技術面規則整理，不構成投資建議"]
+    return "\n".join(lines)
