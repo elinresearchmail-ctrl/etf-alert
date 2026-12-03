@@ -565,6 +565,21 @@ def maxr_ok(prm, st) -> bool:
     return not st or not isinstance(st, tuple) or st[0] < mx
 
 
+def read_bias() -> str:
+    """今日多空偏向：repo 根目錄 bias.txt 寫 long（偏多）／short（偏空）／auto（照系統）。"""
+    v = os.environ.get("DT_BIAS", "")
+    if not v:
+        try:
+            v = (__import__("pathlib").Path(__file__).resolve().parent / "bias.txt").read_text(encoding="utf-8").split()[0]
+        except Exception:  # noqa: BLE001
+            v = "auto"
+    v = v.strip().lower()
+    return v if v in ("long", "short") else "auto"
+
+
+BIAS = read_bias()
+
+
 def long_ok(st) -> bool:
     """固定規則：大盤翻黑、或正在急殺（15 分鐘跌 ≥0.5%，或從高點回落 ≥1% 而且跌破開盤區低點）就不做多。"""
     if not st or not isinstance(st, tuple):
@@ -1601,6 +1616,13 @@ class Live:
         if side == 1 and strat != "DIPBUY" and not long_ok(self.mret):
             print(f"略過 {name}：大盤翻黑／急殺，不做多")
             return
+        r_now = self.mret[0] if isinstance(self.mret, tuple) and self.mret else None
+        if BIAS == "long" and side == -1 and not (r_now is not None and r_now < 0):
+            print(f"略過 {name}：今日偏多，大盤沒翻黑不放空")
+            return
+        if BIAS == "short" and side == 1 and not (r_now is not None and r_now > 0):
+            print(f"略過 {name}：今日偏空，大盤沒翻紅不做多")
+            return
         if side == -1 and S.is_financial(c):
             print(f"略過 {name}：空方避開金融股")
             self.done.add((strat, c))
@@ -1638,7 +1660,7 @@ class Live:
                                 "ex": s.get("ex")}
         arrow = "🟥 做多" if side == 1 else "🟩 放空"
         size = SIZE.get(strat, BASE_SIZE)
-        careful = side == 1 and self.nq is not None and self.nq < 0
+        careful = side == 1 and BIAS != "long" and ((self.nq is not None and self.nq < 0) or BIAS == "short")
         if careful:
             size = size // 2
         msg = [f"⚡ 當沖訊號｜{NAMES[strat]}", f"{arrow} {name} @ {price:.2f}", f"停損 {stop:.2f}"]
@@ -1828,9 +1850,15 @@ def swing_morning(bot, status_sent: bool, wait: bool = False):
     except Exception as e:  # noqa: BLE001
         print("波段開盤前提醒失敗：", repr(e))
     try:
-        msg = short_morning_msg()
-        if msg:
-            S.send_telegram(msg)
+        if BIAS == "long":
+            S.send_telegram("📈 今日偏多模式\n・做多照常、部位不減碼（就算美股期貨是黑的）\n"
+                            "・空單只在大盤翻黑（跌破昨收）時才做\n・要改回自動：把 bias.txt 改成 auto")
+        else:
+            msg = short_morning_msg()
+            if msg:
+                if BIAS == "short":
+                    msg += "\n\n📉 今日偏空模式：做多只在大盤翻紅時才做、部位減半"
+                S.send_telegram(msg)
     except Exception as e:  # noqa: BLE001
         print("今日空方觀察失敗：", repr(e))
     bot.swing_sent = True
