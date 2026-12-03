@@ -1,1 +1,1 @@
-{"date": "2026-12-02", "params": {"up": 0.06, "near": 0.25, "vol": 1.5, "limit": "exclude", "mkt": null, "exit": "open"}, "picks": [{"code": "6870", "name": "騰雲", "price": 602.0}]}
+{"date": "2026-12-03", "params": {"up": 0.04, "near": 0.25, "vol": 1.5, "limit": "exclude", "mkt": null, "exit": "open"}, "picks": [{"code": "2464", "name": "盟立", "price": 180.0}, {"code": "3529", "name": "力旺", "price": 2360.0}, {"code": "6870", "name": "騰雲", "price": 661.0}, {"code": "6112", "name": "邁達特", "price": 51.9}, {"code": "2353", "name": "宏碁", "price": 29.1}]}
