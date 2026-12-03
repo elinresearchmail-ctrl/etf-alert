@@ -157,9 +157,19 @@ def main():
         rh = S.fetch_history(uni, "1y", adjust=False)
         if day is not None and day.date() == today:
             rh = S.merge_today(rh, day, official)
-        msg = SW.radar(rh, SW.stock_names(), f"{last:%m/%d}", watch)
-        if msg:
-            S.send_telegram(msg, only_owner=False)
+        names = SW.stock_names()
+        for weak in (False, True):  # 先強勢、再弱勢（空方）；表格圖失敗就改發文字
+            sent = False
+            try:
+                got = SW.radar_image(rh, names, f"{last:%m/%d}", watch, weak, f"/tmp/radar_{int(weak)}.png")
+                if got:
+                    sent = S.send_photo(got[0], got[1], only_owner=False)
+            except Exception as e:  # noqa: BLE001
+                print("雷達表格圖失敗：", repr(e))
+            if not sent:
+                msg = (SW.radar_weak if weak else SW.radar)(rh, names, f"{last:%m/%d}", watch)
+                if msg:
+                    S.send_telegram(msg, only_owner=False)
     except Exception as e:  # noqa: BLE001
         print("強勢股雷達失敗：", repr(e))
 

@@ -474,6 +474,34 @@ def subscribers(token: str, owner: str) -> list[str]:
     return sorted(ids)
 
 
+def send_photo(path: str, caption: str = "", only_owner: bool = False) -> bool:
+    """發圖片（表格圖）。成功回傳 True；沒設定 token 時只印出路徑。"""
+    import uuid
+    token, chat = os.environ.get("TELEGRAM_BOT_TOKEN", ""), os.environ.get("TELEGRAM_CHAT_ID", "")
+    if not token or not chat:
+        print("圖片：", path, "\n", caption)
+        return True
+    data = open(path, "rb").read()
+    targets = [chat] if only_owner else subscribers(token, chat)
+    ok = False
+    for to in targets:
+        bd = uuid.uuid4().hex
+        parts = []
+        for k, v in (("chat_id", str(to)), ("caption", caption[:1024])):
+            parts.append(f"--{bd}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode())
+        parts.append(f"--{bd}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"radar.png\"\r\n"
+                     f"Content-Type: image/png\r\n\r\n".encode() + data + b"\r\n")
+        parts.append(f"--{bd}--\r\n".encode())
+        req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendPhoto", data=b"".join(parts),
+                                     headers={"Content-Type": f"multipart/form-data; boundary={bd}"})
+        try:
+            urllib.request.urlopen(req, timeout=30).read()
+            ok = True
+        except Exception as e:  # noqa: BLE001
+            print("telegram photo error:", to, e)
+    return ok
+
+
 def send_telegram(text: str, only_owner: bool = False):
     """預設發給所有訂閱者（掃 QR code 加入的朋友＋你自己）；only_owner=True 只發給你。"""
     token, chat = os.environ.get("TELEGRAM_BOT_TOKEN", ""), os.environ.get("TELEGRAM_CHAT_ID", "")
