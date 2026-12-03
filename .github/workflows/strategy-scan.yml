@@ -21,7 +21,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -q pandas numpy pyyaml yfinance cryptography
+      - run: pip install -q pandas numpy pyyaml yfinance cryptography matplotlib
+      - name: 安裝中文字型（表格圖用）
+        run: (sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk) >/dev/null || true
       - name: Scan
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.ARB_BOT_TOKEN }}
