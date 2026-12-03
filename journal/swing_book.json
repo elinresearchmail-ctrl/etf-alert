@@ -1,5 +1,22 @@
 {
- "pending": [],
+ "pending": [
+  {
+   "sector": "貨櫃航運",
+   "mode": "多頭",
+   "long": [
+    "2603"
+   ],
+   "short": null,
+   "target": null,
+   "stop": 0.045,
+   "size": {
+    "long": {
+     "2603": 0.2
+    },
+    "short": {}
+   }
+  }
+ ],
  "open": [],
- "last": "2026-12-02"
+ "last": "2026-12-03"
 }
