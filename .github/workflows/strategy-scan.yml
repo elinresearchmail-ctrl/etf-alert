@@ -33,7 +33,7 @@ jobs:
         if: always()
         run: |
           [ -d journal ] || exit 0
-          mkdir -p /tmp/j && cp journal/swing_book.json journal/swing.csv /tmp/j/ 2>/dev/null || true
+          mkdir -p /tmp/j && for f in swing_book.json swing.csv weak_watch.json; do cp journal/$f /tmp/j/ 2>/dev/null || true; done
           git config user.name "etf-alert-bot"
           git config user.email "etf-alert-bot@users.noreply.github.com"
           git fetch -q origin main
@@ -41,6 +41,6 @@ jobs:
           mkdir -p journal && cp /tmp/j/* journal/ 2>/dev/null || true
           git add journal
           if ! git diff --cached --quiet; then
-            git commit -q -m "update swing journal"
+            git commit -q -m "update swing journal & weak watch"
             git push -q origin HEAD:main
           fi

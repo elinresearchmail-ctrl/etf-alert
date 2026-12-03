@@ -13,6 +13,12 @@ on:
         type: boolean
         default: true
 
+permissions:
+  contents: write
+
+concurrency:
+  group: journal-scan
+
 jobs:
   radar:
     runs-on: ubuntu-latest
@@ -32,3 +38,18 @@ jobs:
           RADAR_WHICH: ${{ inputs.which }}
           RADAR_ONLY_OWNER: ${{ inputs.only_owner }}
         run: python radar_now.py
+      - name: 儲存空方觀察清單（明天 08:50 盤前用）
+        if: always()
+        run: |
+          [ -f journal/weak_watch.json ] || exit 0
+          cp journal/weak_watch.json /tmp/weak_watch.json
+          git config user.name "etf-alert-bot"
+          git config user.email "etf-alert-bot@users.noreply.github.com"
+          for i in 1 2 3 4 5; do
+            git fetch -q origin main && git reset -q --hard origin/main
+            mkdir -p journal && cp /tmp/weak_watch.json journal/weak_watch.json
+            git add journal/weak_watch.json
+            git diff --cached --quiet && exit 0
+            git commit -q -m "update weak watch" && git push -q origin HEAD:main && exit 0
+            sleep $((RANDOM % 10 + 5))
+          done
