@@ -1,0 +1,34 @@
+name: 強勢弱勢股雷達（手動）
+
+on:
+  workflow_dispatch:
+    inputs:
+      which:
+        description: "要發哪一個"
+        type: choice
+        options: [both, strong, weak]
+        default: both
+      only_owner:
+        description: "只發給我（不發訂閱者）"
+        type: boolean
+        default: true
+
+jobs:
+  radar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -q pandas numpy pyyaml yfinance cryptography matplotlib
+      - name: 安裝中文字型（表格圖用）
+        run: (sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk) >/dev/null || true
+      - name: 發送雷達
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.ARB_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.ARB_CHAT_ID }}
+          RADAR_WHICH: ${{ inputs.which }}
+          RADAR_ONLY_OWNER: ${{ inputs.only_owner }}
+        run: python radar_now.py
