@@ -891,6 +891,8 @@ def backtest(strategy, prm, prepared, ctx, closes, days, hot=None, index=None, s
             ix = (otc_index or {}).get(d) if otc_codes and code in otc_codes else None  # 上櫃看櫃買指數
             r = simulate_day(strategy, prm, arr, pc.get(code), tags.get(code), ix or index.get(d), code in hset,
                              us.get(d), asia.get(d))
+            if r and r[0] == -1 and S.is_financial(code):  # 空方避開金融股（和盤中一致）
+                continue
             if r:
                 res.append({"date": d, "code": code, "side": r[0], "ret": r[1]})
     return pd.DataFrame(res)
@@ -1338,6 +1340,47 @@ GLOBAL_LIVE = {"NQ=F": "那指期", "^N225": "日經", "^KS11": "韓綜合"}
 _GLOBAL_PREV: dict = {}
 
 
+def weak_codes() -> set:
+    """前一天收盤的空方觀察清單（弱勢股雷達分數最高的 20 檔）：一起放進盯盤股票池。"""
+    try:
+        import strong_watch as SW
+        return {x["code"] for x in SW.load_weak().get("picks", [])}
+    except Exception as e:  # noqa: BLE001
+        print("空方觀察清單讀取失敗：", e)
+        return set()
+
+
+def short_morning_msg() -> str | None:
+    """08:50 今日空方觀察：前一天弱勢股雷達前段班＋美股期貨、日韓即時盤。"""
+    import strong_watch as SW
+    d = SW.load_weak()
+    picks = d.get("picks", [])
+    if not picks:
+        return None
+    avg, each = None, {}
+    try:
+        avg, each = global_now()
+    except Exception as e:  # noqa: BLE001
+        print("國際盤抓取失敗：", e)
+    mood = "、".join(f"{GLOBAL_LIVE.get(k, k)} {v:+.2%}" for k, v in each.items())
+    nq = each.get("NQ=F")
+    bear = nq is not None and nq < 0
+    lines = [f"🐻 今日空方觀察（{d.get('day', '?')} 收盤的弱勢股，前 {min(10, len(picks))} 檔）"]
+    if mood:
+        lines.append(f"國際盤：{mood}")
+    lines.append("👉 美股期貨偏弱：今天空方優先，做多部位減半" if bear else "美股期貨沒有轉弱：空單只等盤中急殺、翻黑訊號")
+    lines.append("")
+    for x in picks[:10]:
+        tags = "、".join(t for t in x.get("tags", []) if not t.startswith("⚠️"))
+        warn = "（負乖離大，小心反彈）" if any(t.startswith("⚠️") for t in x.get("tags", [])) else ""
+        lines.append(f"  {x['code']} {x.get('name', '')} 昨收 {x['close']:g}（{x['chg']:+.1%}）｜{x['score']}分｜{tags}{warn}")
+    lines += ["",
+              "做法：不要開盤就追空。等開盤後反彈不過 VWAP（均價）或跌破開盤後低點，再看系統的「翻黑空／順勢急殺空」訊號",
+              "這些股票今天也會加進當沖盯盤名單；平盤以下不能放空的限制照規定",
+              "僅為策略規則的機械式篩選，不構成投資建議"]
+    return "\n".join(lines)
+
+
 def global_now() -> tuple[float | None, dict]:
     """即時國際盤：那斯達克期貨＋日經＋韓綜合，各自相對昨收漲跌與平均（Yahoo，可能延遲幾分鐘）。
     昨收一天只抓一次；盤中每次只抓一批 5 分 K。"""
@@ -1557,6 +1600,10 @@ class Live:
         s = self.st[c]
         if side == 1 and strat != "DIPBUY" and not long_ok(self.mret):
             print(f"略過 {name}：大盤翻黑／急殺，不做多")
+            return
+        if side == -1 and S.is_financial(c):
+            print(f"略過 {name}：空方避開金融股")
+            self.done.add((strat, c))
             return
         if sum(1 for k in self.pos if k[0] == strat) >= MAX_OPEN:
             print(f"略過 {name}：{NAMES.get(strat, strat)} 已同時持有 {MAX_OPEN} 檔")
@@ -1780,6 +1827,12 @@ def swing_morning(bot, status_sent: bool, wait: bool = False):
         S.send_telegram(swing_morning_msg())
     except Exception as e:  # noqa: BLE001
         print("波段開盤前提醒失敗：", repr(e))
+    try:
+        msg = short_morning_msg()
+        if msg:
+            S.send_telegram(msg)
+    except Exception as e:  # noqa: BLE001
+        print("今日空方觀察失敗：", repr(e))
     bot.swing_sent = True
     bot.save(status_sent)
 
@@ -1818,7 +1871,8 @@ def live():
         hot = set(top_value_codes(TOP_N))
     except Exception as e:  # noqa: BLE001
         print("成交值排行抓取失敗：", e)
-    codes = sorted((({c for cs in sectors.values() for c in cs} | hot | watch_codes()) if enabled else set()) | set(on_pending))
+    codes = sorted((({c for cs in sectors.values() for c in cs} | hot | watch_codes() | weak_codes()) if enabled else set())
+                   | set(on_pending))
     print(f"盯盤 {len(codes)} 檔（成交值前 {TOP_N} 大 {len(hot)} 檔）")
     ctx, _ = daily_context(sectors)
     today = datetime.now(TPE).date()

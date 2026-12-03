@@ -158,6 +158,10 @@ def main():
         if day is not None and day.date() == today:
             rh = S.merge_today(rh, day, official)
         names = SW.stock_names()
+        try:
+            SW.save_weak(rh, names, f"{last:%m/%d}")
+        except Exception as e:  # noqa: BLE001
+            print("空方觀察清單儲存失敗：", repr(e))
         for weak in (False, True):  # 先強勢、再弱勢（空方）；表格圖失敗就改發文字
             sent = False
             try:

@@ -232,6 +232,9 @@ def weak_one(df: pd.DataFrame) -> dict | None:
 def _collect(hist: dict, weak: bool):
     fn = weak_one if weak else radar_one
     allrows = []
+    if weak:
+        import sector_strategy as S
+        hist = {c: df for c, df in hist.items() if not S.is_financial(c)}  # 空方避開金融股
     for code, df in hist.items():
         try:
             r = fn(df)
@@ -279,7 +282,7 @@ def _collect(hist: dict, weak: bool):
 def _title(weak, day_label, allrows, rows):
     if weak:
         return (f"🧊 全市場弱勢股雷達（空方）{day_label}",
-                f"成交值前 {RADAR_N} 大：跌破5日或10日線 {len(allrows)} 檔，弱勢分數≥4 的 {len(rows)} 檔")
+                f"成交值前 {RADAR_N} 大（不含金融股）：跌破5日或10日線 {len(allrows)} 檔，弱勢分數≥4 的 {len(rows)} 檔")
     return (f"🔭 全市場強勢股雷達 {day_label}",
             f"成交值前 {RADAR_N} 大：站上5日或10日線 {len(allrows)} 檔，強勢分數≥4 的 {len(rows)} 檔")
 
@@ -414,3 +417,29 @@ def radar_image(hist, names, day_label, watch, weak, path) -> tuple[str, str] | 
             used += 1
         cap = cap.rstrip("、")
     return str(path), cap
+
+
+# ---------------------------------------------------------------- 空方觀察清單（給隔天盤前、當沖股票池用）
+WEAK_FILE = Path(__file__).resolve().parent / "journal" / "weak_watch.json"
+
+
+def save_weak(hist: dict, names: dict, day_label: str, top: int = 20) -> None:
+    """把弱勢分數最高的股票存起來：隔天 08:50 發「今日空方觀察」，盤中也一起盯。"""
+    import json
+    got = _collect(hist, True)
+    if not got:
+        return
+    _, rows, _, _ = got
+    out = [{"code": c, "name": names.get(c, ""), "close": round(r["close"], 2), "chg": round(r["chg"], 4),
+            "score": r["score"], "tags": r["tags"]} for c, r in rows[:top]]
+    WEAK_FILE.parent.mkdir(exist_ok=True)
+    WEAK_FILE.write_text(json.dumps({"day": day_label, "picks": out}, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"空方觀察清單 {len(out)} 檔已存")
+
+
+def load_weak() -> dict:
+    import json
+    try:
+        return json.loads(WEAK_FILE.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}

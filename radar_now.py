@@ -24,6 +24,10 @@ def main():
     last = max((df.index[-1] for df in rh.values() if df is not None and len(df)), default=datetime.now(TPE))
     label = f"{last:%m/%d}"
     names = SW.stock_names()
+    try:
+        SW.save_weak(rh, names, label)
+    except Exception as e:  # noqa: BLE001
+        print("空方觀察清單儲存失敗：", repr(e))
     kinds = {"strong": [False], "weak": [True]}.get(which, [False, True])
     for weak in kinds:
         sent = False

@@ -411,6 +411,8 @@ def entry_signals(p, sectors, i: int, busy: set[str] | None = None, cache: dict 
             if not pr:
                 continue
             s, w, corr = pr
+            if is_financial(w):  # 空方避開金融股
+                continue
             if not (ma_ok(p, s, i, 1) and ma_ok(p, w, i, -1)):
                 continue
             ratio = ratio_series(p, s, w)
@@ -422,7 +424,7 @@ def entry_signals(p, sectors, i: int, busy: set[str] | None = None, cache: dict 
             if sec["sector"] in busy or sec["short_stage"] != "起跌" or any(o["sector"] == sec["sector"] for o in out):
                 continue
             legs = []
-            for c in list(reversed(sec["rank"]))[:1 if PARAMS["SHORT_WEAKEST_ONLY"] else 2]:
+            for c in [x for x in reversed(sec["rank"]) if not is_financial(x)][:1 if PARAMS["SHORT_WEAKEST_ONLY"] else 2]:
                 bounced = i > 0 and p["high"].iloc[i - 1][c] >= p["ma5"].iloc[i - 1][c]
                 cl = p["close"].iloc[i][c]
                 if bounced and cl <= p["ma5"].iloc[i][c] and cl < p["ma20"].iloc[i][c] and ma_ok(p, c, i, -1):
@@ -472,6 +474,15 @@ def subscribers(token: str, owner: str) -> list[str]:
         except Exception as e:  # noqa: BLE001
             print("訂閱名單讀取失敗，只發給自己：", e)
     return sorted(ids)
+
+
+# 金融股（銀行、金控、保險、證券、期貨）：空方策略一律避開
+FIN_EXTRA = {"5820", "5864", "5876", "5878", "5880", "6005", "6015", "6016", "6020", "6021", "6023", "6024", "6026"}
+
+
+def is_financial(code: str) -> bool:
+    c = str(code)
+    return c.startswith("28") or c in FIN_EXTRA
 
 
 def send_photo(path: str, caption: str = "", only_owner: bool = False) -> bool:
