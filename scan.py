@@ -114,7 +114,8 @@ def main():
             lines.append(f"  比值 {ratio.iloc[i]:.3f} 創20日新高｜跌破20日均 {ratio.iloc[i - 19:i + 1].mean():.3f} 出場")
     if tuned:
         lines += ["", f"📌 使用策略篩選選出的策略：{'、'.join(S.PARAMS['MODES'])}"]
-    lines += ["", "規則：賺10%後改用5日線移動停利；10個交易日沒賺到3%就出場；空單連2天漲停就回補",
+    lines += ["", f"規則：賺10%後改用5日線移動停利；{S.PARAMS['TIME_STOP_DAYS']}個交易日沒賺到"
+                  f"{S.PARAMS['TIME_STOP_MIN']:.0%}就出場；空單連2天漲停就回補",
               "僅為策略規則的機械式篩選，不構成投資建議"]
     S.send_telegram("\n".join(lines))
 

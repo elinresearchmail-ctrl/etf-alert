@@ -34,6 +34,7 @@ LONG_GRID = {
     "VALUE_RATIO": [1.0, 1.3],
     "SPLIT_NEAR_HIGH": [1.0, 0.97],
     "MA_ALIGN": [False, True],          # 都要站上 5、10 日線；True 再加 5 日線 > 10 日線
+    "TIME_STOP_DAYS": [5, 7, 10],       # 幾個交易日沒賺到 3% 就出場（時間成本：越短越快換股）
 }
 SHORT_GRID = {
     "MODES": [["空頭"]],
@@ -103,6 +104,8 @@ def label(v):
         bits.append("離新高3%內" if v["SPLIT_NEAR_HIGH"] < 1 else "龍頭創新高")
     bits.append(f"量能{v['VALUE_RATIO']}x")
     bits.append("站上5、10日線＋多頭排列" if v.get("MA_ALIGN") else "站上5、10日線")
+    if v.get("TIME_STOP_DAYS"):
+        bits.append(f"{v['TIME_STOP_DAYS']}天沒賺3%出場")
     return "｜".join(bits)
 
 
