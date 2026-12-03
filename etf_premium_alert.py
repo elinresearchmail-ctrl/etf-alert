@@ -39,6 +39,10 @@ INVITE_CODE = os.environ.get("INVITE_CODE", "")
 SUBS_FILE = "subscribers.enc"
 
 START = (9, 0)
+# 開盤頭幾分鐘報價、淨值估算都不穩，先不發；之後第一次整理成「一則總覽」，不再一檔一則洗版
+QUIET_UNTIL = tuple(int(x) for x in os.environ.get("QUIET_UNTIL", "09:15").split(":"))
+# 同一檔通知後又收斂，這段時間內再回到門檻只在「比上次更極端 STEP」時才再發（避免在門檻附近來回洗版）
+COOLDOWN_MIN = int(os.environ.get("COOLDOWN_MIN", "30"))
 END = tuple(int(x) for x in os.environ.get("END_TIME", "13:30").split(":"))  # 預設盯整個盤中
 
 
@@ -430,6 +434,8 @@ def run_test():
 def run_loop():
     today = now().strftime("%Y%m%d")
     alerted = {}      # code -> 上次通知時的 |折溢價|，同方向
+    calmed = {}       # code -> (收斂時間, 之前通知過的最大 |折溢價|)：冷卻期內不重複通知
+    summary_done = False
     day_extreme = {}  # code -> 當日最極端那筆
     fresh_seen = False
 
@@ -452,6 +458,9 @@ def run_loop():
             time.sleep(POLL)
             continue
 
+        t = now()
+        quiet = (t.hour, t.minute) < QUIET_UNTIL
+        first_batch = []
         for code, r in rows.items():
             if not watched(code) or r["date"] != today:
                 continue  # 只用當日官方資料
@@ -461,19 +470,39 @@ def run_loop():
             prev = day_extreme.get(code)
             if prev is None or abs(p) > abs(prev["prem"]):
                 day_extreme[code] = r
+            if quiet:
+                continue  # 開盤頭幾分鐘不發
 
             if abs(p) < THRESHOLD:
                 # 回到門檻內：若之前有通知過，發一次收斂通知後重置
                 if code in alerted and abs(p) < THRESHOLD / 2:
                     send(f"✅ 價差收斂 {code} {r['name']} 目前 {p:+.2f}%（可考慮平倉）")
+                    calmed[code] = (t, alerted[code][1])
                     del alerted[code]
                 continue
 
             sign = 1 if p > 0 else -1
             last = alerted.get(code)
-            if last is None or last[0] != sign or abs(p) >= last[1] + STEP:
+            if last is not None and last[0] == sign and abs(p) < last[1] + STEP:
+                continue
+            cd = calmed.get(code)
+            if last is None and cd and (t - cd[0]).total_seconds() < COOLDOWN_MIN * 60 and abs(p) < cd[1] + STEP:
+                continue  # 剛收斂又回來，沒有更極端就不重複發
+            if not summary_done:
+                first_batch.append(r)
+            else:
                 send(fmt(r))
-                alerted[code] = (sign, abs(p))
+            alerted[code] = (sign, abs(p))
+        if not quiet and not summary_done and fresh_seen:
+            summary_done = True
+            if first_batch:
+                first_batch.sort(key=lambda x: x["prem"])
+                lines = [f"📊 開盤後折溢價總覽（{QUIET_UNTIL[0]:02d}:{QUIET_UNTIL[1]:02d}，|價差| ≥ {THRESHOLD:g}%，共 {len(first_batch)} 檔）"]
+                for x in first_batch:
+                    lines.append(f"{'🟢 折' if x['prem'] < 0 else '🔴 溢'} {x['prem']:+.2f}%｜{x['code']} {x['name'][:12]}"
+                                 f"｜市價 {x['price']:.2f}／淨值 {x['nav']:.2f}")
+                lines.append("之後只在新出現、或價差再擴大 0.5% 時才個別通知｜⚠️ 持股鎖漲跌停時淨值會失真")
+                send("\n".join(lines))
 
         # 開盤 20 分鐘還拿不到當日資料 → 多半是休市
         if not fresh_seen and now() > now().replace(hour=9, minute=20):
