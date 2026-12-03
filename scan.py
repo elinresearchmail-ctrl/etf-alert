@@ -133,6 +133,20 @@ def main():
     except Exception as e:  # noqa: BLE001
         print("實測報告失敗：", repr(e))
 
+    # ---- 強勢股追蹤（strong_watch.yaml）
+    try:
+        import strong_watch as SW
+        wcodes = sorted(SW.watch_codes())
+        if wcodes:
+            wh = S.fetch_history(wcodes, "1y", adjust=False)
+            if day is not None and day.date() == today:
+                wh = S.merge_today(wh, day, official)
+            msg = SW.report(wh, f"{last:%m/%d}")
+            if msg:
+                S.send_telegram(msg, only_owner=True)
+    except Exception as e:  # noqa: BLE001
+        print("強勢股追蹤失敗：", repr(e))
+
 
 if __name__ == "__main__":
     main()
