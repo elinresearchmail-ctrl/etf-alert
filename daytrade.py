@@ -129,6 +129,11 @@ GRIDS = {
     "FADE3": {"imkt": ["crash", "black"], "rel": [0.01, 0.02], "brk": ["vwap", "orl"], "below": [False, True],
               "tp": [0.02, 0.03], "sl": [0.02, 0.03], "start": ["09:15", "09:30"], "ext": [None],
               "kbar": [None, "body"], "maxr": [0.0, 0.005, 0.01]},
+    # 開低走低順勢空（12/07 那種盤）：大盤開低走低、在今天低點附近，或反彈不過前高又轉弱時，
+    # 空比大盤弱、跌破 VWAP 或開盤 30 分低點的股票；不要求「急殺」，所以慢慢盤跌的日子也抓得到
+    "FADE4": {"imkt": ["gapdn"], "rel": [0.01, 0.02], "brk": ["vwap", "orl"], "below": [True],
+              "tp": [0.02, 0.03], "sl": [0.02, 0.03], "start": ["09:30", "10:00"], "end": ["11:30", "12:30"],
+              "ext": [None], "kbar": [None, "body"], "maxr": [0.0]},
     # 大漲急殺買進（12/03 的想法）：大盤今天曾大漲 ihi 以上，盤中急殺從高點回落 dd，指數開始回升時，
     # 買今天還強（漲 ≥sret）、從高點拉回 ≥sdd、這根突破前一根高點的股票；停利 tp、停損 sl（固定百分比）
     "DIPBUY": {"ihi": [0.01, 0.015], "dd": [0.006, 0.01], "sret": [0.0, 0.02], "sdd": [0.015, 0.03],
@@ -150,8 +155,8 @@ GRIDS = {
 NAMES = {"ORB": "開盤區間突破", "LEAD": "強勢龍頭追價", "FADE": "翻黑空（衝高回落）", "FADE2": "急殺空（衝高回落）",
          "MOMO": "強勢股順勢做多",
          "DIP": "紅盤拉回轉強做多", "FADE_ALL": "翻黑空（不限族群備援）", "FADE3": "順勢急殺空",
-         "DIPBUY": "大漲急殺買進"}
-BASE_STRAT = {"FADE_ALL": "FADE"}  # 備援版用同一套規則，只是參數不同
+         "DIPBUY": "大漲急殺買進", "FADE4": "開低走低順勢空"}
+BASE_STRAT = {"FADE_ALL": "FADE", "FADE4": "FADE3"}  # 備援版用同一套規則，只是參數不同
 TOP_N = int(os.environ.get("DT_TOP_N", "100"))   # 每天成交值前 N 大納入股票池
 
 
@@ -566,15 +571,24 @@ def maxr_ok(prm, st) -> bool:
 
 
 def read_bias() -> str:
-    """今日多空偏向：repo 根目錄 bias.txt 寫 long（偏多）／short（偏空）／auto（照系統）。"""
+    """今日多空偏向：repo 根目錄 bias.txt 寫「long 12/08」（偏多）／「short 12/08」（偏空）／「auto」。
+    一定要寫日期，只有那一天有效；日期不是今天就自動回到 auto，避免忘了改回來。"""
     v = os.environ.get("DT_BIAS", "")
     if not v:
         try:
-            v = (__import__("pathlib").Path(__file__).resolve().parent / "bias.txt").read_text(encoding="utf-8").split()[0]
+            v = (__import__("pathlib").Path(__file__).resolve().parent / "bias.txt").read_text(encoding="utf-8")
         except Exception:  # noqa: BLE001
             v = "auto"
-    v = v.strip().lower()
-    return v if v in ("long", "short") else "auto"
+    parts = v.strip().lower().split()
+    mode = parts[0] if parts else "auto"
+    if mode not in ("long", "short"):
+        return "auto"
+    today = datetime.now(TPE)
+    days = {f"{today:%m/%d}", f"{today.month}/{today.day}", f"{today:%Y-%m-%d}", f"{today:%m%d}"}
+    if len(parts) < 2 or parts[1] not in days:
+        print(f"bias.txt 的日期不是今天（{' '.join(parts)}），今天用 auto")
+        return "auto"
+    return mode
 
 
 BIAS = read_bias()
@@ -799,7 +813,7 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
         return None
 
     if strategy == "FADE3":
-        st, en = _hm(prm["start"]), (11, 30)
+        st, en = _hm(prm["start"]), _hm(prm.get("end") or "11:30")
         for k in range(1, exit_i):
             if t[k] < st:
                 continue
@@ -1001,6 +1015,12 @@ def fade3_ok(prm, m, ret, close, prev_bar_close, vwap, orl, prev_close) -> bool:
     if prm["imkt"] == "crash":
         if not ((chg <= -JUMP_15M or off_hi <= -JUMP_HL) and broke):
             return False
+    elif prm["imkt"] == "gapdn":
+        # 開低走低：大盤跌 ≥0.5%，而且在今天低點 0.3% 以內，或反彈不過前高又轉弱
+        off_lo = m[3] if len(m) > 3 else 0.0
+        lhf = bool(m[6]) if len(m) > 6 else False
+        if not (r <= -0.005 and (off_lo <= 0.003 or lhf)):
+            return False
     elif not (r < 0 and off_hi <= -0.005):
         return False
     if ret - r > -prm["rel"]:  # 要比大盤弱 rel 以上
@@ -1038,7 +1058,8 @@ def _label(strategy, prm):
         return (f"09:30–12:30｜大盤今天曾漲≥{prm['ihi']:.1%}、從高點殺≥{prm['dd']:.1%}、還紅盤而且開始回升"
                 f"｜股票漲≥{prm['sret']:.0%}、從高點拉回≥{prm['sdd']:.1%}、突破前一根高點｜停利{prm['tp']:.1%}、停損{prm['sl']:.1%}")
     if strategy == "FADE3":
-        return (f"{prm['start']}–11:30｜大盤{'急殺' if prm['imkt'] == 'crash' else '翻黑而且從高點回落0.5%'}"
+        mk = {"crash": "急殺", "gapdn": "開低走低（跌≥0.5%、在今日低點附近或反彈不過高）"}.get(prm["imkt"], "翻黑而且從高點回落0.5%")
+        return (f"{prm['start']}–{prm.get('end') or '11:30'}｜大盤{mk}"
                 f"｜比大盤弱≥{prm['rel']:.0%}｜跌破{'VWAP' if prm['brk'] == 'vwap' else '開盤30分低點'}"
                 f"｜{'平盤下也空' if prm['below'] else '只空平盤以上'}｜停利{prm['tp']:.0%}、停損{prm['sl']:.0%}")
     if strategy == "DIP":
@@ -1217,6 +1238,9 @@ REPLAY_EXTRA: dict = {  # 對照組：沒啟用的設定也拿來比，看當天
                   "ext": None, "kbar": None}),
     "大漲急殺買進（大盤曾漲1%、殺0.6%、股票拉回1.5%、停利停損2%）": (
         "DIPBUY", {"ihi": 0.01, "dd": 0.006, "sret": 0.0, "sdd": 0.015, "tp": 0.02, "sl": 0.02, "kbar": None, "ext": None}),
+    "開低走低順勢空（大盤跌0.5%在低點附近、比大盤弱1%、破開盤30分低點、停利停損2%）": (
+        "FADE4", {"imkt": "gapdn", "rel": 0.01, "brk": "orl", "below": True, "tp": 0.02, "sl": 0.02, "start": "09:30",
+                  "end": "12:30", "ext": None, "kbar": None, "maxr": 0.0}),
     "急殺空（盤中漲≥2%版）": ("FADE2", {"gap": 0.02, "trigger": "rise", "only_weak": False, "start": "09:15",
                                   "target": "prevclose", "mkt": "crash2", "ext": None, "kbar": "body"}),
 }
@@ -1537,8 +1561,8 @@ class Live:
                 self._fade(fk, c, s, bar, hm, tag, send, name)
             # ---- FADE3（順勢急殺空）
             prm = self.enabled.get("FADE3")
-            if prm and not any((k, c) in self.done for k in ("FADE", "FADE_ALL", "FADE2", "FADE3")) \
-                    and _hm(prm["start"]) <= hm <= (11, 30) and s.get("prev"):
+            if prm and not any((k, c) in self.done for k in ("FADE", "FADE_ALL", "FADE2", "FADE3", "FADE4")) \
+                    and _hm(prm["start"]) <= hm <= _hm(prm.get("end") or "11:30") and s.get("prev"):
                 bars = s.get("bars") or []
                 early = [b["low"] for b in bars if (b["t"].hour, b["t"].minute) < (9, 30)]
                 orl = min(early) if early and hm >= (9, 30) else None
@@ -1549,6 +1573,20 @@ class Live:
                     self.open("FADE3", c, -1, px, px * (1 + prm["sl"]), px * (1 - prm["tp"]), send, name,
                               note=f"大盤{'急殺' if prm['imkt'] == 'crash' else '翻黑'}｜比大盤弱、跌破"
                                    f"{'VWAP' if prm['brk'] == 'vwap' else '開盤30分低點'}｜現股當沖先賣")
+            # ---- FADE4（開低走低順勢空）
+            prm = self.enabled.get("FADE4")
+            if prm and not any((k, c) in self.done for k in ("FADE", "FADE_ALL", "FADE2", "FADE3", "FADE4")) \
+                    and _hm(prm["start"]) <= hm <= _hm(prm.get("end") or "11:30") and s.get("prev"):
+                bars = s.get("bars") or []
+                early = [b["low"] for b in bars if (b["t"].hour, b["t"].minute) < (9, 30)]
+                orl = min(early) if early and hm >= (9, 30) else None
+                pbc = bars[-2]["close"] if len(bars) > 1 else bar["open"]
+                if fade3_ok(prm, self.mret, s["price"] / s["prev"] - 1, bar["close"], pbc, s["vwap"], orl, s["prev"]) \
+                        and self.xok("FADE4", -1):
+                    px = s["price"]
+                    self.open("FADE4", c, -1, px, px * (1 + prm["sl"]), px * (1 - prm["tp"]), send, name,
+                              note=f"大盤開低走低｜比大盤弱、跌破{'VWAP' if prm['brk'] == 'vwap' else '開盤30分低點'}"
+                                   "｜現股當沖先賣")
             # ---- DIPBUY（大漲急殺買進）
             prm = self.enabled.get("DIPBUY")
             if prm and not any((k, c) in self.done for k in ("DIP", "DIPBUY")) and (9, 30) <= hm <= (12, 30) \
@@ -1594,7 +1632,7 @@ class Live:
 
     def _fade(self, fk, c, s, bar, hm, tag, send, name):
         prm = self.enabled.get(fk)
-        if not prm or any((k, c) in self.done for k in ("FADE", "FADE_ALL", "FADE2", "FADE3")):
+        if not prm or any((k, c) in self.done for k in ("FADE", "FADE_ALL", "FADE2", "FADE3", "FADE4")):
             return
         if prm["only_weak"] and tag != "weak":
             return
@@ -1787,7 +1825,9 @@ def swing_morning_msg() -> str:
                 names[m.group(1)] = m.group(2).strip()
     except Exception:  # noqa: BLE001
         pass
-    longs = [x for x in book.get("pending", []) if x.get("mode") in S.LONG_MODES]
+    held = {x.get("sector") for x in book.get("open", [])}
+    longs = [x for x in book.get("pending", []) if x.get("mode") in S.LONG_MODES
+             and x.get("sector") not in held]  # 同族群已經持有，開盤不會再買，不提醒
     exits = [x for x in book.get("open", []) if x.get("exit_why") and x.get("mode") in S.LONG_MODES]
     codes = sorted({c for x in longs for c in x.get("long", [])} | {c for x in exits for c in x.get("long", {})})
     q = {}
