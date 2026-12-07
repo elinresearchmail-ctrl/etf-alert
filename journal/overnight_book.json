@@ -1,1 +1,1 @@
-{"date": "2026-12-04", "params": {"up": 0.06, "near": 0.25, "vol": 1.5, "limit": "exclude", "mkt": null, "exit": "open"}, "picks": []}
+{"date": "2026-12-07", "params": {"up": 0.06, "near": 0.25, "vol": 1.5, "limit": "exclude", "mkt": null, "exit": "open"}, "picks": [{"code": "5490", "name": "同亨", "price": 34.65}, {"code": "4174", "name": "浩鼎", "price": 86.0}]}
