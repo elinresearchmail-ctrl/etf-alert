@@ -1,21 +1,22 @@
 {
- "pending": [],
- "open": [
+ "pending": [
   {
-   "sector": "貨櫃航運",
-   "mode": "多頭",
-   "long": {
-    "2603": 400000.0
-   },
-   "short": {},
-   "entry": {
-    "2603": 270.0
-   },
-   "entry_date": "2026-12-04",
-   "peak": 0.0,
+   "sector": "IC設計",
+   "mode": "拉回",
+   "long": [
+    "3661"
+   ],
+   "short": null,
+   "target": 4570.0,
    "stop": 0.045,
-   "target": null
+   "size": {
+    "long": {
+     "3661": 0.2
+    },
+    "short": {}
+   }
   }
  ],
- "last": "2026-12-07"
+ "open": [],
+ "last": "2026-12-08"
 }
