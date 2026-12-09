@@ -128,7 +128,10 @@ GRIDS = {
     # 停損、停利都用固定百分比（賺賠對稱）；below：可不可以空在平盤以下
     "FADE3": {"imkt": ["crash", "black"], "rel": [0.01, 0.02], "brk": ["vwap", "orl"], "below": [False, True],
               "tp": [0.02, 0.03], "sl": [0.02, 0.03], "start": ["09:15", "09:30"], "ext": [None],
-              "kbar": [None, "body"], "maxr": [0.0, 0.005, 0.01]},
+              "kbar": [None, "body"], "maxr": [0.0, 0.005, 0.01],
+              # nodn：已經跌超過 5%、或開盤就開低超過 0.7% 的不空（12/09 用 65 天資料檢查：
+              # 三段期間勝率都提高約 8 個百分點，套用實盤上限後勝率 58%→65%）
+              "filt": [None, "nodn"]},
     # 開低走低順勢空（12/07 那種盤）：大盤開低走低、在今天低點附近，或反彈不過前高又轉弱時，
     # 空比大盤弱、跌破 VWAP 或開盤 30 分低點的股票；不要求「急殺」，所以慢慢盤跌的日子也抓得到
     "FADE4": {"imkt": ["gapdn"], "rel": [0.01, 0.02], "brk": ["vwap", "orl"], "below": [True],
@@ -570,6 +573,16 @@ def maxr_ok(prm, st) -> bool:
     return not st or not isinstance(st, tuple) or st[0] < mx
 
 
+FILT_DN, FILT_GAP = 0.05, 0.007
+
+
+def filt_ok(prm, ret_now: float, gap: float) -> bool:
+    """順勢急殺空的追加過濾：已經跌太多（容易反彈）或一開盤就開低的不空。"""
+    if prm.get("filt") != "nodn":
+        return True
+    return ret_now > -FILT_DN and gap > -FILT_GAP
+
+
 def read_bias() -> str:
     """今日多空偏向：repo 根目錄 bias.txt 寫「long 12/08」（偏多）／「short 12/08」（偏空）／「auto」。
     一定要寫日期，只有那一天有效；日期不是今天就自動回到 auto，避免忘了改回來。"""
@@ -821,7 +834,8 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
                 return None
             m = mret(k)
             if not fade3_ok(prm, m, c[k] / prev_close - 1, c[k], c[k - 1], vwap[k],
-                            float(np.min(l[:6])) if k >= 6 else None, prev_close) or not xok(k, -1):
+                            float(np.min(l[:6])) if k >= 6 else None, prev_close) or not xok(k, -1) \
+                    or not filt_ok(prm, c[k] / prev_close - 1, o[0] / prev_close - 1):
                 continue
             if k + 1 >= len(o) or (not prm["below"] and o[k + 1] < prev_close):
                 return None
@@ -918,12 +932,14 @@ def backtest(strategy, prm, prepared, ctx, closes, days, hot=None, index=None, s
             if code not in sector_codes and code not in hset:
                 continue
             ix = (otc_index or {}).get(d) if otc_codes and code in otc_codes else None  # 上櫃看櫃買指數
+            det = {}
             r = simulate_day(strategy, prm, arr, pc.get(code), tags.get(code), ix or index.get(d), code in hset,
-                             us.get(d), asia.get(d))
+                             us.get(d), asia.get(d), detail=det)
             if r and r[0] == -1 and S.is_financial(code):  # 空方避開金融股（和盤中一致）
                 continue
             if r:
-                res.append({"date": d, "code": code, "side": r[0], "ret": r[1]})
+                res.append({"date": d, "code": code, "side": r[0], "ret": r[1],
+                            "t_in": det.get("t_in", ""), "t_out": det.get("t_out", "")})
     return pd.DataFrame(res)
 
 
@@ -935,6 +951,27 @@ def stats(df):
     aw, al = (w.mean() if len(w) else 0.0), (-l.mean() if len(l) else 0.0)
     return {"n": int(len(r)), "win": float(len(w) / len(r)), "exp": float(r.mean()),
             "payoff": float(aw / al) if al else 9.99}
+
+
+def capped(df):
+    """照實盤上限重算：同一天依進場時間先後，同時最多 MAX_OPEN 檔、一天最多 MAX_PER_DAY 筆。
+    回測會把一天幾十檔同時出現的訊號全算進去，實盤只做得到前幾筆，成績可能差很多。"""
+    if df.empty or "t_in" not in df:
+        return df
+    keep = []
+    for _, g in df.groupby("date"):
+        held, n = [], 0
+        for i, r in g.sort_values("t_in").iterrows():
+            held = [x for x in held if x > r["t_in"]]
+            if len(held) >= MAX_OPEN or n >= MAX_PER_DAY:
+                continue
+            keep.append(i)
+            held.append(r["t_out"] or "99:99")
+            n += 1
+    return df.loc[keep]
+
+
+CAP_MIN_TRADES = int(os.environ.get("DT_CAP_MIN_TRADES", "8"))
 
 
 def fmt(s):
@@ -1061,7 +1098,8 @@ def _label(strategy, prm):
         mk = {"crash": "急殺", "gapdn": "開低走低（跌≥0.5%、在今日低點附近或反彈不過高）"}.get(prm["imkt"], "翻黑而且從高點回落0.5%")
         return (f"{prm['start']}–{prm.get('end') or '11:30'}｜大盤{mk}"
                 f"｜比大盤弱≥{prm['rel']:.0%}｜跌破{'VWAP' if prm['brk'] == 'vwap' else '開盤30分低點'}"
-                f"｜{'平盤下也空' if prm['below'] else '只空平盤以上'}｜停利{prm['tp']:.0%}、停損{prm['sl']:.0%}")
+                f"｜{'平盤下也空' if prm['below'] else '只空平盤以上'}｜停利{prm['tp']:.0%}、停損{prm['sl']:.0%}"
+                + ("｜已跌>5%或開低>0.7%不空" if prm.get("filt") == "nodn" else ""))
     if strategy == "DIP":
         return (f"開盤跳空≥{prm['gap']:.0%}｜{prm['start']}後"
                 + (f"、{prm['end']}前" if prm.get("end") and prm["end"] != "13:00" else "") + "｜跌破VWAP後站回就買"
@@ -1141,15 +1179,16 @@ def optimize():
              f"股票池：族群股＋每天成交值前 {TOP_N} 大｜加權指數 {'有' if index else '缺'}｜櫃買指數 {otc_src}（上櫃 {len(otc_codes)} 檔）｜費半 {'有' if us else '缺'}｜即時國際盤 {'有' if asia else '缺'}",
              f"已扣成本 {COST:.2%}／筆（手續費＋當沖稅 0.15%）；13:15 強制平倉",
              f"門檻：訓練 ≥{min_train} 筆、驗證 ≥{min_test} 筆；兩段每筆都要賺 ≥{min_exp:.1%}（留給滑價）、勝率都要 ≥{min_win:.0%}、"
-             f"盈虧比都要 ≥{MIN_PF:g}（避免賺小賠大）"]
+             f"盈虧比都要 ≥{MIN_PF:g}（避免賺小賠大）；驗證期套用實盤上限（同時 {MAX_OPEN} 檔、一天 {MAX_PER_DAY} 筆）重算也要過關"]
     chosen, all_res = {}, []
     for strat, grid in GRIDS.items():
         rows = []
         for combo in itertools.product(*grid.values()):
             prm = dict(zip(grid, combo))
             tr = stats(backtest(strat, prm, prepared, ctx, closes, train, hot, index, sector_codes, us, asia, otc_index, otc_codes))
-            te = stats(backtest(strat, prm, prepared, ctx, closes, test, hot, index, sector_codes, us, asia, otc_index, otc_codes))
-            rows.append({"strategy": strat, "prm": prm, "train": tr, "test": te})
+            te_df = backtest(strat, prm, prepared, ctx, closes, test, hot, index, sector_codes, us, asia, otc_index, otc_codes)
+            te = stats(te_df)
+            rows.append({"strategy": strat, "prm": prm, "train": tr, "test": te, "cap": stats(capped(te_df))})
             print(f"[{strat}] {label(strat, prm)}  訓練 {fmt(tr)}  驗證 {fmt(te)}", flush=True)
         all_res += rows
         ok = [r for r in rows if r["train"]["n"] >= min_train and r["train"]["exp"] >= min_exp and r["train"]["win"] >= min_win
@@ -1162,8 +1201,12 @@ def optimize():
         band = lambda r: r["train"]["win"] >= top - 0.05 - 1e-9  # noqa: E731
         ok.sort(key=lambda r: (0 if band(r) else 1, 0 if band(r) else -int(r["train"]["win"] * 20),
                                -round(r["train"]["exp"], 4), simple(r["prm"])))
+        # 驗證期還要用「實盤上限」（同時 3 檔、一天 5 筆）重算一次也過關：回測一天幾十檔同時出訊號，
+        # 實盤只做得到最早的幾筆，那幾筆不一定好（12/09 檢查：紅盤拉回做多全部算 +0.03%，套上限變 -0.36%）
+        cap_ok = lambda r: (r["cap"]["n"] >= CAP_MIN_TRADES and r["cap"]["exp"] >= min_exp  # noqa: E731
+                            and r["cap"]["win"] >= min_win and pf_ok(r["cap"]))
         best = next((r for r in ok if r["test"]["n"] >= min_test and r["test"]["exp"] >= min_exp
-                     and r["test"]["win"] >= min_win and pf_ok(r["test"])), None)
+                     and r["test"]["win"] >= min_win and pf_ok(r["test"]) and cap_ok(r)), None)
         lines += ["", f"【{NAMES[strat]}】{len(rows)} 組，訓練期過關 {len(ok)} 組"]
         if not ok:  # 沒過關也列出最接近的 3 組，看是筆數不夠還是虧錢
             near = sorted(rows, key=lambda r: -r["train"]["exp"] if r["train"]["n"] else 9)[:3]
@@ -1181,17 +1224,21 @@ def optimize():
             if len(shown) >= 3:
                 break
         for r in shown:
-            good = r["test"]["n"] >= min_test and r["test"]["exp"] >= min_exp and r["test"]["win"] >= min_win and pf_ok(r["test"])
-            lines += [f"{'✅' if good else '❌'} {label(strat, r['prm'])}", f"   訓練 {fmt(r['train'])}", f"   驗證 {fmt(r['test'])}"]
+            good = (r["test"]["n"] >= min_test and r["test"]["exp"] >= min_exp and r["test"]["win"] >= min_win
+                    and pf_ok(r["test"]) and cap_ok(r))
+            lines += [f"{'✅' if good else '❌'} {label(strat, r['prm'])}", f"   訓練 {fmt(r['train'])}", f"   驗證 {fmt(r['test'])}",
+                      f"   驗證（套實盤上限）{fmt(r['cap'])}"]
         if best:
             chosen[strat] = best
             lines += [f"🏆 採用：{label(strat, best['prm'])}",
-                      f"   訓練 {fmt(best['train'])}", f"   驗證 {fmt(best['test'])}"]
+                      f"   訓練 {fmt(best['train'])}", f"   驗證 {fmt(best['test'])}",
+                      f"   驗證（套實盤上限）{fmt(best['cap'])}"]
             if strat == "FADE" and best["prm"]["only_weak"]:
                 # 採用的只空起跌族群：沒有起跌族群的日子（例如族群剛轉強、大盤卻急殺）會整天沒空單，
                 # 所以另外挑一組「不限族群」的當備援，一樣要訓練、驗證都過關
                 backup = next((r for r in ok if not r["prm"]["only_weak"] and r["test"]["n"] >= min_test
-                               and r["test"]["exp"] >= min_exp and r["test"]["win"] >= min_win and pf_ok(r["test"])), None)
+                               and r["test"]["exp"] >= min_exp and r["test"]["win"] >= min_win and pf_ok(r["test"])
+                               and cap_ok(r)), None)
                 if backup:
                     chosen["FADE_ALL"] = backup
                     lines += [f"🛟 備援（不限族群，沒有起跌族群時也能空）：{label(strat, backup['prm'])}",
@@ -1568,7 +1615,8 @@ class Live:
                 orl = min(early) if early and hm >= (9, 30) else None
                 pbc = bars[-2]["close"] if len(bars) > 1 else bar["open"]
                 if fade3_ok(prm, self.mret, s["price"] / s["prev"] - 1, bar["close"], pbc, s["vwap"], orl, s["prev"]) \
-                        and (prm["below"] or s["price"] >= s["prev"]) and self.xok("FADE3", -1):
+                        and (prm["below"] or s["price"] >= s["prev"]) and self.xok("FADE3", -1) \
+                        and filt_ok(prm, s["price"] / s["prev"] - 1, s["open"] / s["prev"] - 1):
                     px = s["price"]
                     self.open("FADE3", c, -1, px, px * (1 + prm["sl"]), px * (1 - prm["tp"]), send, name,
                               note=f"大盤{'急殺' if prm['imkt'] == 'crash' else '翻黑'}｜比大盤弱、跌破"
