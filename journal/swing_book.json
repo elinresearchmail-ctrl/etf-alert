@@ -1,22 +1,38 @@
 {
  "pending": [
   {
-   "sector": "IC設計",
+   "sector": "PCB",
    "mode": "拉回",
    "long": [
-    "3661"
+    "3044"
    ],
    "short": null,
-   "target": 4570.0,
+   "target": 552.0,
    "stop": 0.045,
    "size": {
     "long": {
-     "3661": 0.2
+     "3044": 0.2
     },
     "short": {}
    }
   }
  ],
- "open": [],
- "last": "2026-12-08"
+ "open": [
+  {
+   "sector": "IC設計",
+   "mode": "拉回",
+   "long": {
+    "3661": 400000.0
+   },
+   "short": {},
+   "entry": {
+    "3661": 4075.0
+   },
+   "entry_date": "2026-12-09",
+   "peak": 0.0,
+   "stop": 0.045,
+   "target": 4570.0
+  }
+ ],
+ "last": "2026-12-09"
 }
