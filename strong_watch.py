@@ -229,12 +229,27 @@ def weak_one(df: pd.DataFrame) -> dict | None:
 
 
 # ---------------------------------------------------------------- 雷達：整理、文字、表格圖
-def _collect(hist: dict, weak: bool):
+MIN_RANGE = 0.02  # 近 20 日平均振幅低於 2% 的不列進空方（高鐵、亞泥這類，當沖空賺不到）
+
+
+def _avg_range(df) -> float:
+    try:
+        x = df.iloc[-20:]
+        return float(((x["high"] - x["low"]) / x["close"].shift(1).fillna(x["close"])).mean())
+    except Exception:  # noqa: BLE001
+        return 1.0
+
+
+def _collect(hist: dict, weak: bool, names: dict | None = None):
     fn = weak_one if weak else radar_one
     allrows = []
+    names = names or {}
+    # 創新板（名稱帶「-創」）一般帳戶不一定能交易，多空都不列
+    hist = {c: df for c, df in hist.items() if not str(names.get(c, "")).endswith("-創")}
     if weak:
         import sector_strategy as S
         hist = {c: df for c, df in hist.items() if not S.is_financial(c)}  # 空方避開金融股
+        hist = {c: df for c, df in hist.items() if _avg_range(df) >= MIN_RANGE}
     for code, df in hist.items():
         try:
             r = fn(df)
@@ -250,7 +265,9 @@ def _collect(hist: dict, weak: bool):
             if r["r20"] <= cut:
                 r["score"] += 1
                 r["tags"].append(f"20日弱勢後20%（{r['r20']:+.0%}）")
-        rows = sorted([x for x in allrows if x[1]["score"] >= 4], key=lambda x: (-x[1]["score"], x[1]["r20"]))
+        # 負乖離大（離月線跌超過 15%）容易急彈：排序時扣 2 分，讓「弱但還沒跌過頭」的排前面
+        rank = lambda r: r["score"] - (2 if r["bias"] <= -0.15 else 0)  # noqa: E731
+        rows = sorted([x for x in allrows if x[1]["score"] >= 4], key=lambda x: (-rank(x[1]), x[1]["r20"]))
         g1 = [x for x in rows if any("新低" in t or "離60日低" in t for t in x[1]["tags"])]
         g2 = [x for x in rows if x not in g1 and any(t in x[1]["tags"] for t in ("剛跌破5、10日線", "剛跌破月線"))]
         g3 = [x for x in rows if x not in g1 and x not in g2]
@@ -282,7 +299,7 @@ def _collect(hist: dict, weak: bool):
 def _title(weak, day_label, allrows, rows):
     if weak:
         return (f"🧊 全市場弱勢股雷達（空方）{day_label}",
-                f"成交值前 {RADAR_N} 大（不含金融股）：跌破5日或10日線 {len(allrows)} 檔，弱勢分數≥4 的 {len(rows)} 檔")
+                f"成交值前 {RADAR_N} 大（不含金融股、創新板、平均振幅<2%）：跌破5日或10日線 {len(allrows)} 檔，弱勢分數≥4 的 {len(rows)} 檔")
     return (f"🔭 全市場強勢股雷達 {day_label}",
             f"成交值前 {RADAR_N} 大：站上5日或10日線 {len(allrows)} 檔，強勢分數≥4 的 {len(rows)} 檔")
 
@@ -300,7 +317,7 @@ def _fmt(x):
 
 
 def _radar_text(hist, names, day_label, watch, weak):
-    got = _collect(hist, weak)
+    got = _collect(hist, weak, names)
     if not got:
         return None
     allrows, rows, secs, others = got
@@ -344,7 +361,7 @@ def _clean(t: str) -> str:
 
 def radar_image(hist, names, day_label, watch, weak, path) -> tuple[str, str] | None:
     """畫成表格圖（PNG）。回傳 (圖檔路徑, 說明文字)；沒資料回傳 None。"""
-    got = _collect(hist, weak)
+    got = _collect(hist, weak, names)
     if not got:
         return None
     import matplotlib
@@ -426,7 +443,7 @@ WEAK_FILE = Path(__file__).resolve().parent / "journal" / "weak_watch.json"
 def save_weak(hist: dict, names: dict, day_label: str, top: int = 20) -> None:
     """把弱勢分數最高的股票存起來：隔天 08:50 發「今日空方觀察」，盤中也一起盯。"""
     import json
-    got = _collect(hist, True)
+    got = _collect(hist, True, names)
     if not got:
         return
     _, rows, _, _ = got
