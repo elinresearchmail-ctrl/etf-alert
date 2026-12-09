@@ -210,6 +210,9 @@ def otc_set(codes) -> set:
                 otc, how = {c for c in codes if c not in listed and not c.startswith("00")}, "上市公司清單反推"
         except Exception as e:  # noqa: BLE001
             print("上市公司清單抓取失敗：", e)
+    if otc is not None and not any(c in otc for c in codes):
+        print(f"上櫃判斷：{how} 跟股票池沒有交集，當作抓取失敗")
+        otc = None
     if otc is not None:
         try:
             old = set(json.loads(OTC_CACHE.read_text())) if OTC_CACHE.exists() else set()
@@ -218,6 +221,13 @@ def otc_set(codes) -> set:
         except Exception:  # noqa: BLE001
             pass
         res = {c for c in codes if c in otc}
+        try:  # 網路清單偶爾回傳怪資料（12/09 出現過「上櫃 0 檔」）：比上次存的少一半以上，就把存的也併進來
+            cached = set(json.loads(OTC_CACHE.read_text())) & set(codes)
+            if len(res) < len(cached) * 0.5:
+                print(f"上櫃判斷：{how} 只有 {len(res)} 檔，比上次存的 {len(cached)} 檔少很多，併用存的清單")
+                res |= cached
+        except Exception:  # noqa: BLE001
+            pass
         print(f"上櫃判斷：{how}，{len(res)} 檔")
         return res
     try:
@@ -719,7 +729,8 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
 
         def done(j, px, why):
             if detail is not None:
-                detail.update(side=side, entry=round(entry, 2), t_in=f"{t[k][0]:02d}:{t[k][1]:02d}", stop=stop,
+                detail.update(val=float((c[:k] * v[:k]).sum()),
+                              side=side, entry=round(entry, 2), t_in=f"{t[k][0]:02d}:{t[k][1]:02d}", stop=stop,
                               target=target, exit=round(px, 2), t_out=f"{t[j][0]:02d}:{t[j][1]:02d}", why=why)
             return side, ((px / entry - 1) if side == 1 else (entry / px - 1)) - COST
 
@@ -939,7 +950,7 @@ def backtest(strategy, prm, prepared, ctx, closes, days, hot=None, index=None, s
                 continue
             if r:
                 res.append({"date": d, "code": code, "side": r[0], "ret": r[1],
-                            "t_in": det.get("t_in", ""), "t_out": det.get("t_out", "")})
+                            "t_in": det.get("t_in", ""), "t_out": det.get("t_out", ""), "val": det.get("val", 0.0)})
     return pd.DataFrame(res)
 
 
@@ -961,7 +972,8 @@ def capped(df):
     keep = []
     for _, g in df.groupby("date"):
         held, n = [], 0
-        for i, r in g.sort_values("t_in").iterrows():
+        g = g.assign(_v=-g["val"]) if "val" in g else g.assign(_v=0.0)
+        for i, r in g.sort_values(["t_in", "_v"]).iterrows():  # 同時出現：成交值大的優先（跟盤中一致）
             held = [x for x in held if x > r["t_in"]]
             if len(held) >= MAX_OPEN or n >= MAX_PER_DAY:
                 continue
@@ -1505,6 +1517,7 @@ class Live:
         self.st: dict[str, dict] = {}     # 每檔的盤中狀態
         self.pos: dict[tuple, dict] = {}  # (策略, 代號) → 部位
         self.done: set = set()           # 今天已經做過的 (策略, 代號)
+        self.opened: set = set()         # 今天真的進場的 (策略, 代號)：算一天筆數上限用
         self.swing_sent = False          # 今天 08:50 波段多方提醒發過了沒
         self.hot: set = set()            # 前一天成交值前 N 大
         self.mret = None                 # 這一檔看的大盤狀態（上市＝加權、上櫃＝櫃買）
@@ -1547,6 +1560,26 @@ class Live:
             s["bh"], s["bl"] = max(s["bh"], x["price"]), min(s["bl"], x["price"])
             s["prev_price"] = x["price"]
 
+    def refresh_index(self, now: datetime):
+        """大盤狀態只用「已經走完的 5 分鐘」收盤算，跟回測（Yahoo 5 分 K 收盤）同一套：
+        原本用每分鐘的值，會比回測多看到 5 分 K 裡面的高低點，急殺判斷跟回測對不起來。"""
+        slot = (now.hour, now.minute - now.minute % 5)
+
+        def five(series):
+            out = {}
+            for (h, m), v in sorted(series.items()):
+                k = (h, m - m % 5)
+                if k < slot:
+                    out[k] = v  # 每 5 分鐘留最後一筆 ≈ 那根 5 分 K 的收盤
+            return index_states(out)[max(out)] if out else None
+
+        tse = five(self.ix_series)
+        if tse is not None:
+            self.mret_tse = self.mret = tse
+        otc = five(self.ix_series_otc)
+        if otc is not None:
+            self.mret_otc = otc
+
     def xok(self, strat, side):
         ext = self.enabled[strat].get("ext")
         if not ext_ok(ext, side, self.us, self.asia):
@@ -1562,7 +1595,9 @@ class Live:
         hm = (now.hour, now.minute)
         if hm >= LAST_ENTRY:
             return
-        for c, s in self.st.items():
+        # 同一時間好幾檔都出訊號、名額不夠時，成交值大的優先（12/09 用 65 天資料比較：比照代號順序，
+        # 順勢急殺空每筆 +0.55%→+0.63%、翻黑空 +0.42%→+0.47%）；回測的實盤上限也用同一個順序
+        for c, s in sorted(self.st.items(), key=lambda x: -x[1].get("pv", 0.0)):
             if not s.get("new_bar") or not s["bars"] or not s.get("open") or not s.get("prev") \
                     or not s.get("high") or not s.get("low"):
                 continue
@@ -1570,6 +1605,7 @@ class Live:
             self._cur = s
             self.mret = self.mret_otc if s.get("ex") == "otc" and self.mret_otc is not None else self.mret_tse
             bar = s["bars"][-1]
+            hm = (bar["t"].hour, bar["t"].minute)  # 用「訊號那根 K」的開始時間判斷時段，跟回測一致（原本用現在時間，早一根進場）
             name = f"{c} {s['name']}"
             # ---- ORB
             prm = self.enabled.get("ORB")
@@ -1716,7 +1752,7 @@ class Live:
         if sum(1 for k in self.pos if k[0] == strat) >= MAX_OPEN:
             print(f"略過 {name}：{NAMES.get(strat, strat)} 已同時持有 {MAX_OPEN} 檔")
             return
-        if sum(1 for k in self.done if k[0] == strat) >= MAX_PER_DAY:
+        if sum(1 for k in self.opened if k[0] == strat) >= MAX_PER_DAY:
             print(f"略過 {name}：{NAMES.get(strat, strat)} 今天已經做 {MAX_PER_DAY} 筆")
             return
         up, dn = limit_prices(s["prev"])
@@ -1736,6 +1772,7 @@ class Live:
             print(f"略過 {name}：停損距離太近（{abs(stop / price - 1):.2%}）")
             return
         self.done.add((strat, c))
+        self.opened.add((strat, c))  # 真的有進場的才算一天 5 筆的額度（略過的不算）
         self.pos[(strat, c)] = {"side": side, "entry": price, "stop": stop, "target": target, "peak": price,
                                 "t_in": datetime.now(TPE).strftime("%H:%M"),
                                 "name": name, "trail": strat in ("LEAD", "MOMO") and self.enabled[strat]["exit"] != "vwap",
@@ -1766,7 +1803,7 @@ class Live:
 
     def save(self, status_sent: bool):
         data = {"date": datetime.now(TPE).strftime("%Y%m%d"), "status_sent": status_sent, "swing_sent": self.swing_sent,
-                "done": ["|".join(k) for k in self.done],
+                "done": ["|".join(k) for k in self.done], "opened": ["|".join(k) for k in self.opened],
                 "pos": {"|".join(k): v for k, v in self.pos.items()}}
         STATE_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
@@ -1780,6 +1817,7 @@ class Live:
             return False
         self.swing_sent = bool(d.get("swing_sent"))
         self.done = {tuple(k.split("|")) for k in d.get("done", [])}
+        self.opened = {tuple(k.split("|")) for k in d.get("opened", d.get("done", []))}
         self.pos = {tuple(k.split("|")): v for k, v in d.get("pos", {}).items()}
         print(f"接續今天狀態：已出過 {len(self.done)} 個訊號，持倉 {len(self.pos)} 筆")
         return bool(d.get("status_sent"))
@@ -2033,11 +2071,10 @@ def live():
             ix = q.pop("t00", None)  # 加權指數
             ox = q.pop("o00", None)  # 櫃買指數
             if ix and ix.get("price") and ix.get("prev"):
-                bot.ix_series[(now.hour, now.minute)] = ix["price"] / ix["prev"] - 1  # 每分鐘留最後一筆，跟回測同一套算法
-                bot.mret_tse = bot.mret = index_states(bot.ix_series)[(now.hour, now.minute)]
+                bot.ix_series[(now.hour, now.minute)] = ix["price"] / ix["prev"] - 1  # 每分鐘留最後一筆
             if ox and ox.get("price") and ox.get("prev"):
                 bot.ix_series_otc[(now.hour, now.minute)] = ox["price"] / ox["prev"] - 1
-                bot.mret_otc = index_states(bot.ix_series_otc)[(now.hour, now.minute)]
+            bot.refresh_index(now)
             if q and next(iter(q.values())).get("date") not in (None, today.strftime("%Y%m%d")):
                 print("即時報價不是今天的（休市？），結束")
                 S.send_telegram("⚡ 今天盤中沒有即時報價（臨時休市／颱風假？），當沖停止盯盤", only_owner=True)
