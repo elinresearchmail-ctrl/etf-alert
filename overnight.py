@@ -34,8 +34,14 @@ FEE = 0.001425 * float(os.environ.get("FEE_DISCOUNT", "0.2"))
 COST = 2 * FEE + 0.003
 MAX_PER_DAY = int(os.environ.get("ON_MAX_PER_DAY", "5"))
 POOL_N = int(os.environ.get("ON_POOL", "300"))
-GRID = {"up": [0.04, 0.06, 0.08], "near": [0.10, 0.25], "vol": [1.5, 2.0],
-        "limit": os.environ.get("ON_LIMIT", "exclude").split(","), "mkt": [None, "up"], "exit": ["open", "close"]}
+GRID = {"up": [0.04, 0.06, 0.08], "near": [0.10, 0.25], "vol": [1.5, 2.0, 2.8],
+        "limit": os.environ.get("ON_LIMIT", "exclude").split(","), "mkt": [None, "up"],
+        # tpsl：隔天盤中賺 2% 停利、賠 5% 停損，都沒碰到收盤前賣（參考 12/10 網路上 XQ 隔日沖的出場）
+        "exit": ["open", "close", "tpsl"],
+        # minv：當天成交量至少幾張（太冷門的隔天不好賣）
+        "minv": [None, 3000]}
+TP, SL = 0.02, 0.05
+# 不管哪種出場：隔天開盤一字鎖漲停就不賣，等漲停打開才賣；整天鎖死就留到再隔天（最多 5 天）
 # 漲停鎖死的股票收盤幾乎排不到，回測假設買得到會高估成績，所以預設不買（ON_LIMIT=exclude,include 可以兩種都測）
 
 
@@ -43,7 +49,11 @@ def label(p: dict) -> str:
     return (f"漲≥{p['up']:.0%}｜收在高檔（離高點≤{p['near']:.0%}）｜量≥{p['vol']}倍"
             f"｜{'漲停鎖死不買' if p['limit'] == 'exclude' else '漲停也買'}"
             f"｜{'所屬大盤收紅才做' if p['mkt'] == 'up' else '不看大盤'}"
-            f"｜{'隔天開盤賣' if p['exit'] == 'open' else '隔天收盤賣'}")
+            + (f"｜當天量≥{p['minv']:,}張" if p.get("minv") else "")
+            + f"｜{EXIT_TXT.get(p['exit'], p['exit'])}｜隔天鎖漲停續抱、打開才賣")
+
+
+EXIT_TXT = {"open": "隔天開盤賣", "close": "隔天收盤賣", "tpsl": f"隔天盤中賺{TP:.0%}停利／賠{SL:.0%}停損、都沒到收盤前賣"}
 
 
 def features(hist: dict) -> dict:
@@ -60,6 +70,7 @@ def features(hist: dict) -> dict:
         "close": f["close"],
         "next_open": f["open"].shift(-1),
         "next_close": f["close"].shift(-1),
+        "o": f["open"], "h": f["high"], "l": f["low"], "volume": f["volume"],
     }
     out["vrank"] = out["value"].rank(axis=1, ascending=False)
     return out
@@ -72,6 +83,8 @@ def picks_for_day(F: dict, i: int, p: dict, index_up: dict, otc_codes: set | Non
     row = lambda k: F[k].iloc[i]  # noqa: E731
     ok = (row("ret") >= p["up"]) & (row("near") <= p["near"]) & (row("vr") >= p["vol"]) & (row("vrank") <= 150) \
         & (row("close") >= 10)
+    if p.get("minv"):
+        ok &= row("volume") >= p["minv"] * 1000
     if p["limit"] == "exclude":
         ok &= ~row("locked").fillna(False)
     codes = ok[ok.fillna(False)].index
@@ -83,13 +96,45 @@ def picks_for_day(F: dict, i: int, p: dict, index_up: dict, otc_codes: set | Non
     return list(vals.items())[:MAX_PER_DAY]
 
 
+def exit_px(F: dict, i: int, c: str, e: float, exit_mode: str):
+    """第 i 天收盤用 e 買進，照出場規則算賣出價（日線模擬）。
+    隔天開盤一字鎖漲停（開＝低＝漲停）整天不賣、留到下一天；開在漲停但盤中打開，就用漲停價賣。"""
+    n = len(F["close"].index)
+    for k in range(i + 1, min(i + 6, n)):
+        pc = F["close"].iloc[k - 1][c]
+        o, h, l, cl = (F[x].iloc[k][c] for x in ("o", "h", "l", "close"))
+        if any(pd.isna(v) for v in (pc, o, h, l, cl)):
+            return None
+        up = pc * 1.095
+        if o >= up and l >= o * 0.999:
+            continue  # 整天鎖漲停：續抱
+        if o >= up:
+            return o  # 開在漲停、盤中打開：打開就賣，約漲停價
+        if exit_mode == "open":
+            return o
+        if exit_mode == "tpsl":
+            tp, sl = e * (1 + TP), e * (1 - SL)
+            if o >= tp or o <= sl:
+                return o
+            hit_tp, hit_sl = h >= tp, l <= sl
+            if hit_tp and hit_sl:
+                return sl if o < e else tp  # 同一天兩邊都碰到：開低先算停損、開高先算停利
+            return tp if hit_tp else sl if hit_sl else cl
+        return cl
+    k = min(i + 5, n - 1)
+    v = F["close"].iloc[k][c]
+    return None if pd.isna(v) else v
+
+
 def backtest(F: dict, p: dict, idx_range, index_up: dict, otc_codes: set | None = None) -> list[float]:
     rets = []
-    nxt = F["next_open"] if p["exit"] == "open" else F["next_close"]
     for i in idx_range:
         for c, _ in picks_for_day(F, i, p, index_up, otc_codes):
-            e, x = F["close"].iloc[i][c], nxt.iloc[i][c]
-            if pd.notna(e) and pd.notna(x) and e > 0:
+            e = F["close"].iloc[i][c]
+            if pd.isna(e) or e <= 0:
+                continue
+            x = exit_px(F, i, c, e, p["exit"])
+            if x is not None and pd.notna(x):
                 rets.append(x / e - 1 - COST)
     return rets
 
@@ -256,7 +301,8 @@ def live_pick(mis_quotes, mret, send, mret_otc=None) -> int:
     if p["mkt"] == "up" and not tse_up and not otc_up:
         send("🌙 隔日沖：加權、櫃買今天都沒收紅，今天不做")
         BOOK.parent.mkdir(exist_ok=True)
-        BOOK.write_text(json.dumps({"date": str(today), "picks": [], "params": p}, ensure_ascii=False), encoding="utf-8")
+        BOOK.write_text(json.dumps({"date": str(today), "picks": [], "params": p,
+                                    "carry": _load_book().get("carry", [])}, ensure_ascii=False), encoding="utf-8")
         return 0
     pool = D.top_value_codes(POOL_N)
     hist = S.fetch_history(pool, "3mo", adjust=False)
@@ -278,6 +324,8 @@ def live_pick(mis_quotes, mret, send, mret_otc=None) -> int:
         locked = at_limit and not (x.get("ask") and x["ask"] <= up_px)  # 漲停但還有賣單＝沒鎖死，買得到
         if ret < p["up"] or near > p["near"] or vr < p["vol"] or price < 10:
             continue
+        if p.get("minv") and x["vol"] < p["minv"]:
+            continue  # 當天量太少
         if locked:
             continue  # 漲停鎖死（委賣掛光）收盤排不到，一律不發；漲停但還有賣單的照常
         if p["mkt"] == "up" and not (otc_up if x.get("ex") == "otc" else tse_up):
@@ -286,9 +334,10 @@ def live_pick(mis_quotes, mret, send, mret_otc=None) -> int:
     cand.sort(reverse=True)
     picks = cand[:MAX_PER_DAY]
     BOOK.parent.mkdir(exist_ok=True)
-    BOOK.write_text(json.dumps({"date": str(today), "params": p, "picks": [
-        {"code": c, "name": x["name"], "price": x["price"]} for _, c, x, _, _, _ in picks]}, ensure_ascii=False),
-        encoding="utf-8")
+    carry = _load_book().get("carry", [])  # 鎖漲停續抱、還沒賣掉的（明天繼續處理）
+    BOOK.write_text(json.dumps({"date": str(today), "params": p, "carry": carry, "picks": [
+        {"code": c, "name": x["name"], "price": x["price"], "buy": str(today)} for _, c, x, _, _, _ in picks]},
+        ensure_ascii=False), encoding="utf-8")
     if not picks:
         send("🌙 隔日沖：今天沒有符合條件的股票")
         return 0
@@ -302,32 +351,70 @@ def live_pick(mis_quotes, mret, send, mret_otc=None) -> int:
     lines.append("")
     for _, c, x, ret, vr, locked in picks:
         lines.append(f"🟥 {c} {x['name']} {x['price']:g}（{ret:+.2%}｜量 {vr:.1f} 倍{'｜漲停未鎖死，還有賣單' if locked else ''}）")
-    lines += ["", f"{'明天開盤賣' if p['exit'] == 'open' else '明天收盤前賣'}｜僅為規則訊號，不構成投資建議"]
+    lines += ["", f"明天{EXIT_TXT.get(p['exit'], '').replace('隔天', '')}；開盤鎖漲停就續抱、打開才賣｜僅為規則訊號，不構成投資建議"]
     send("\n".join(lines))
     return len(picks)
 
 
-def live_exit(quotes: dict, now, send, final: bool = False) -> bool:
-    """隔天：開盤後用開盤價（或 13:15 用現價）算昨天隔日沖的成績，寫進 journal/overnight.csv。回傳是否處理完。"""
-    import csv
+def pending_codes(today) -> list[str]:
+    """今天要處理賣出的隔日沖股票：昨天（或更早）買的＋鎖漲停續抱的。"""
     book = _load_book()
-    if not book.get("picks") or book.get("done") or book.get("date") == str(now.date()):
-        return True
+    out = [x["code"] for x in book.get("carry", []) if not x.get("sold")]
+    if book.get("date") and book["date"] != str(today) and not book.get("done"):
+        out += [x["code"] for x in book.get("picks", []) if not x.get("sold")]
+    return out
+
+
+def live_exit(quotes: dict, now, send, final: bool = False) -> bool:
+    """隔天盤中處理賣出，寫進 journal/overnight.csv。回傳是否今天都處理完。
+    規則：開盤一字鎖漲停（還沒有賣單）先不賣，漲停打開才賣；13:15 還鎖著就續抱到明天。
+    沒鎖漲停時照出場方式：開盤賣／盤中賺 2% 停利、賠 5% 停損、都沒到 13:15 賣／13:15 賣。"""
+    import csv
+    import daytrade as D
+    book = _load_book()
+    today = str(now.date())
     p = book.get("params") or {}
-    if p.get("exit") == "close" and not final:
-        return False
+    mode = p.get("exit", "open")
+    items = [x for x in book.get("carry", []) if not x.get("sold")]
+    if book.get("date") and book["date"] != today and not book.get("done"):
+        items += [x for x in book.get("picks", []) if not x.get("sold")]
+    if not items:
+        return True
     rows, lines = [], []
-    for pk in book["picks"]:
-        x = quotes.get(pk["code"])
-        px = (x or {}).get("open") if p.get("exit") == "open" else (x or {}).get("price")
+    for pk in items:
+        x = quotes.get(pk["code"]) or {}
+        px, op, prev = x.get("price"), x.get("open"), x.get("prev")
         if not px:
-            if not final:
-                return False  # 開盤價還沒出來，等下一輪
             continue
-        r = px / pk["price"] - 1 - COST
-        rows.append({"買進日": book["date"], "賣出日": str(now.date()), "代號": pk["code"], "名稱": pk["name"],
-                     "買進價": pk["price"], "賣出價": round(px, 2), "扣成本報酬": round(r, 5)})
-        lines.append(f"{'✅' if r > 0 else '⛔'} {pk['code']} {pk['name']} {pk['price']:g} → {px:g}（{r:+.2%}）")
+        e = pk["price"]
+        up_px = D.limit_prices(prev)[0] if prev else None
+        locked = bool(up_px and px >= up_px and not (x.get("ask") and x["ask"] <= up_px))
+        sell, why = None, ""
+        if locked:
+            if final:
+                pk["held"] = pk.get("held", 0) + 1
+                lines.append(f"🔒 {pk['code']} {pk['name']} 鎖漲停 {px:g}（{px / e - 1 - COST:+.2%}），續抱到明天")
+            continue
+        if op and up_px and op >= up_px:
+            sell, why = px, "漲停打開"
+        elif mode == "open" and op:
+            sell, why = op, "開盤賣"
+        elif mode == "tpsl":
+            if px >= e * (1 + TP):
+                sell, why = px, f"停利 {TP:.0%}"
+            elif px <= e * (1 - SL):
+                sell, why = px, f"停損 {SL:.0%}"
+            elif final:
+                sell, why = px, "收盤前賣"
+        elif final:
+            sell, why = px, "收盤前賣"
+        if sell is None:
+            continue
+        pk["sold"] = True
+        r = sell / e - 1 - COST
+        rows.append({"買進日": pk.get("buy", book.get("date")), "賣出日": today, "代號": pk["code"], "名稱": pk["name"],
+                     "買進價": e, "賣出價": round(sell, 2), "扣成本報酬": round(r, 5)})
+        lines.append(f"{'✅' if r > 0 else '⛔'} {pk['code']} {pk['name']} {e:g} → {sell:g}（{r:+.2%}｜{why}）")
     if rows:
         JOURNAL.parent.mkdir(exist_ok=True)
         new = not JOURNAL.exists()
@@ -336,12 +423,24 @@ def live_exit(quotes: dict, now, send, final: bool = False) -> bool:
             if new:
                 w.writeheader()
             w.writerows(rows)
-        avg = np.mean([r["扣成本報酬"] for r in rows])
-        send("\n".join([f"🌙 隔日沖出場（{'開盤賣' if p.get('exit') == 'open' else '收盤前賣'}）"] + lines
-                       + [f"平均 {avg:+.2%}｜每檔 20 萬試算合計 {sum(r['扣成本報酬'] for r in rows) * 200000:+,.0f} 元"]))
-    book["done"] = True
+    if rows or (final and lines):
+        msg = [f"🌙 隔日沖出場"] + lines
+        if rows:
+            msg.append(f"這次賣出 {len(rows)} 檔｜每檔 20 萬試算合計 {sum(r['扣成本報酬'] for r in rows) * 200000:+,.0f} 元")
+        send("\n".join(msg))
+    left = [x for x in items if not x.get("sold")]
+    if book.get("date") != today:
+        book["done"] = not [x for x in book.get("picks", []) if not x.get("sold")]
+    if final:
+        # 還鎖漲停的：搬到 carry 明天繼續（最多抱 5 天，第 5 天收盤直接賣）
+        keep = [x for x in left if x.get("held", 0) < 5]
+        if book.get("date") != today:
+            book["carry"] = [x for x in book.get("carry", []) if not x.get("sold") and x in keep] + \
+                            [x for x in book.get("picks", []) if not x.get("sold") and x in keep]
+            book["picks"] = [x for x in book.get("picks", []) if x.get("sold")]
+            book["done"] = True
     BOOK.write_text(json.dumps(book, ensure_ascii=False), encoding="utf-8")
-    return True
+    return final or not left
 
 
 if __name__ == "__main__":

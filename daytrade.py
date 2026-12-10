@@ -1420,14 +1420,18 @@ def mis_quotes(codes: list[str]) -> dict[str, dict]:
             c = str(m.get("c", "")).strip()
             pos = lambda v: v if v and v > 0 else None  # noqa: E731  報價 0／"-" 都當成沒有
             z = pos(_num(m.get("z")))
-            if z is None:  # 這一刻沒成交：用最佳買價，再不行用最佳賣價（漲跌停鎖住時常是 0）
-                z = pos(_num(str(m.get("b", "")).split("_")[0])) or pos(_num(str(m.get("a", "")).split("_")[0]))
+            bid = pos(_num(str(m.get("b", "")).split("_")[0]))
+            ask = pos(_num(str(m.get("a", "")).split("_")[0]))
+            traded = z is not None
+            if z is None:  # 這一刻沒成交：用買賣價中間（只有一邊就用那一邊；漲跌停鎖住時常只剩一邊）
+                # 12/10 大立光：原本直接用最佳買價 4150，但當天最低成交 4155，空單回補被記成沒成交過的價格
+                z = (bid + ask) / 2 if bid and ask else (bid or ask)
             if not c or z is None:
                 continue
             out[c] = {"name": m.get("n", ""), "price": z, "open": pos(_num(m.get("o"))), "high": pos(_num(m.get("h"))),
                       "low": pos(_num(m.get("l"))), "prev": pos(_num(m.get("y"))), "vol": _num(m.get("v")) or 0,
                       "date": m.get("d"), "time": m.get("t"), "ex": m.get("ex"),
-                      "ask": pos(_num(str(m.get("a", "")).split("_")[0]))}  # 最佳賣價：漲停時有它代表還買得到
+                      "ask": ask, "bid": bid, "traded": traded}  # 最佳賣價：漲停時有它代表還買得到
         time.sleep(1)
     return out
 
@@ -1542,6 +1546,7 @@ class Live:
                 s["cv"] += dv
             s["last_vol"] = x["vol"]
             s["price"] = x["price"]
+            s["bid"], s["ask"], s["traded"] = x.get("bid"), x.get("ask"), x.get("traded", True)
             s["ex"] = x.get("ex") or s.get("ex")
             for k in ("open", "high", "low", "prev"):  # 這次沒給（0／空白）就沿用上一次的值
                 if x.get(k):
@@ -1735,6 +1740,12 @@ class Live:
 
     def open(self, strat, c, side, price, stop, target, send, name, note="", vwap_exit=None):
         s = self.st[c]
+        if not s.get("traded", True):  # 這一刻沒成交：進場價用實際成交得到的那一邊（空單看買價、多單看賣價）
+            adj = s.get("bid") if side == -1 else s.get("ask")
+            if adj and price:
+                k = adj / price
+                price, stop = adj, stop * k
+                target = target * k if target else target
         if side == 1 and strat != "DIPBUY" and not long_ok(self.mret):
             print(f"略過 {name}：大盤翻黑／急殺，不做多")
             return
@@ -1829,6 +1840,8 @@ class Live:
             if not s:
                 continue
             px, side = s["price"], p["side"]
+            if not s.get("traded", True):  # 這一刻沒成交：出場價用實際買得到／賣得到的那一邊（空單回補看賣價、多單賣出看買價）
+                px = (s.get("ask") if side == -1 else s.get("bid")) or px
             if not px or px <= 0 or abs(px / p["entry"] - 1) > 0.25:  # 報價異常（0 或離譜跳動）就跳過這一輪
                 continue
             p["peak"] = max(p["peak"], px) if side == 1 else min(p["peak"], px)
@@ -2008,8 +2021,7 @@ def live():
     import overnight as ON
     on_p = ON.load_params()                       # 隔日沖：今天 13:20 要不要挑股
     on_book = ON._load_book()                     # 隔日沖：昨天買的，今天要賣
-    on_pending = [x["code"] for x in on_book.get("picks", [])] \
-        if not on_book.get("done") and on_book.get("date") and on_book["date"] != str(datetime.now(TPE).date()) else []
+    on_pending = ON.pending_codes(datetime.now(TPE).date())  # 昨天買的＋鎖漲停續抱的
     enabled = {}
     if PARAMS_FILE.exists():
         enabled = {k: v["params"] for k, v in json.loads(PARAMS_FILE.read_text(encoding="utf-8")).get("strategies", {}).items()}
@@ -2044,7 +2056,7 @@ def live():
     status("\n".join(["⚡ 今日當沖啟用（09:00–13:15 盯盤）：" if enabled else "⚡ 今日當沖：沒有策略過關"]
                       + [f"・{NAMES[k]}：{label(k, v)}" for k, v in enabled.items()]
                       + ([f"🌙 隔日沖：13:20 發候選｜{ON.label(on_p)}"] if on_p else [])
-                      + ([f"🌙 昨天隔日沖 {len(on_pending)} 檔，今天{'開盤' if (on_book.get('params') or {}).get('exit') == 'open' else '收盤前'}賣出"]
+                      + ([f"🌙 昨天隔日沖 {len(on_pending)} 檔，今天{ON.EXIT_TXT.get((on_book.get('params') or {}).get('exit', 'open'), '').replace('隔天', '')}（開盤鎖漲停就續抱）"]
                          if on_pending else [])
                       + [f"🌏 費半昨晚 {bot.us:+.2%}" if bot.us is not None else "🌏 費半：抓不到",
                          "🌏 目前 " + ("｜".join(f"{GLOBAL_LIVE[k]} {v:+.2%}" for k, v in each.items()) or "抓不到"),
