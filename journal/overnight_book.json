@@ -1,1 +1,1 @@
-{"date": "2026-12-10", "params": {"up": 0.06, "near": 0.25, "vol": 1.5, "limit": "exclude", "mkt": null, "exit": "open"}, "picks": [{"code": "7799", "name": "禾榮科", "price": 503.0}, {"code": "7714", "name": "創泓科技", "price": 201.0}]}
+{"date": "2026-12-11", "picks": [], "params": {"up": 0.04, "near": 0.1, "vol": 2.8, "limit": "exclude", "mkt": "up", "exit": "open", "minv": null}, "carry": []}
