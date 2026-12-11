@@ -172,15 +172,16 @@ def _read_csv(path) -> list[dict]:
         rows = list(csv.DictReader(f))
     # 排除報價異常的紀錄（例如出場價 0：盤中抓到空白報價誤判停損）
     return [r for r in rows if not ("出場價" in r and "進場價" in r and _bad(r))
-            and not ("賣出價" in r and _bad({"進場價": r.get("買進價"), "出場價": r.get("賣出價")}))]
+            and not ("賣出價" in r and _bad({"進場價": r.get("買進價"), "出場價": r.get("賣出價")}, 1.0))]
 
 
-def _bad(r) -> bool:
+def _bad(r, limit: float = 0.25) -> bool:
+    """價格是 0 或漲跌離譜（當沖 >25%）當作報價異常。隔日沖鎖漲停續抱好幾天可能漲超過 25%，放寬到 100%。"""
     try:
         e, x = float(r["進場價"]), float(r["出場價"])
     except (TypeError, ValueError):
         return False  # 波段的進出場價是「代號@價格」格式，不檢查
-    return x <= 0 or e <= 0 or abs(x / e - 1) > 0.25
+    return x <= 0 or e <= 0 or abs(x / e - 1) > limit
 
 
 def _stats(rets: list[float]) -> str:

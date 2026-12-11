@@ -432,8 +432,8 @@ def live_exit(quotes: dict, now, send, final: bool = False) -> bool:
     if book.get("date") != today:
         book["done"] = not [x for x in book.get("picks", []) if not x.get("sold")]
     if final:
-        # 還鎖漲停的：搬到 carry 明天繼續（最多抱 5 天，第 5 天收盤直接賣）
-        keep = [x for x in left if x.get("held", 0) < 5]
+        # 還鎖漲停的：搬到 carry 明天繼續（鎖死賣不掉就只能續抱，直到打開）
+        keep = left
         if book.get("date") != today:
             book["carry"] = [x for x in book.get("carry", []) if not x.get("sold") and x in keep] + \
                             [x for x in book.get("picks", []) if not x.get("sold") and x in keep]

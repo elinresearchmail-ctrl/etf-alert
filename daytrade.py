@@ -325,6 +325,30 @@ def fetch_intraday(codes: list[str]) -> dict[str, pd.DataFrame]:
     return _merge(load_stored(codes), _yahoo_intraday(codes))
 
 
+def _yahoo_today(codes: list[str]) -> dict[str, pd.DataFrame]:
+    """最近 5 天的 5 分 K（盤中重啟補 K 棒用；指數代號原樣，個股自動加 .TW／.TWO）。"""
+    import yfinance as yf
+    out = {}
+    for suffix in ("", ".TW", ".TWO"):
+        todo = [c for c in codes if c not in out and ((suffix == "") == c.startswith("^"))]
+        if not todo:
+            continue
+        raw = yf.download([c + suffix for c in todo], period="5d", interval="5m", auto_adjust=False,
+                          group_by="ticker", progress=False, threads=True, prepost=False)
+        for c in todo:
+            try:
+                df = raw[c + suffix] if isinstance(raw.columns, pd.MultiIndex) else raw
+                df = df.rename(columns=str.lower)[["open", "high", "low", "close", "volume"]].dropna()
+            except KeyError:
+                continue
+            if len(df):
+                idx = pd.to_datetime(df.index)
+                idx = idx.tz_convert("Asia/Taipei") if idx.tz is not None else idx.tz_localize("Asia/Taipei")
+                df.index = idx.tz_localize(None)
+                out[c] = df
+    return out
+
+
 def _yahoo_intraday(codes: list[str]) -> dict[str, pd.DataFrame]:
     """Yahoo 近 60 天 5 分 K（台北時間）。"""
     import yfinance as yf
@@ -732,7 +756,7 @@ def simulate_day(strategy: str, prm: dict, arr: tuple, prev_close: float, tag: s
                 detail.update(val=float((c[:k] * v[:k]).sum()),
                               side=side, entry=round(entry, 2), t_in=f"{t[k][0]:02d}:{t[k][1]:02d}", stop=stop,
                               target=target, exit=round(px, 2), t_out=f"{t[j][0]:02d}:{t[j][1]:02d}", why=why)
-            return side, ((px / entry - 1) if side == 1 else (entry / px - 1)) - COST
+            return side, ((px / entry - 1) if side == 1 else (1 - px / entry)) - COST  # 空單：以進場金額算（原本 entry/px-1 會高估）
 
         for j in range(k, exit_i + 1):
             if side == 1:
@@ -1545,6 +1569,7 @@ class Live:
                 s["pv"] += dv * x["price"]
                 s["cv"] += dv
             s["last_vol"] = x["vol"]
+            s["name"] = x.get("name") or s.get("name")
             s["price"] = x["price"]
             s["bid"], s["ask"], s["traded"] = x.get("bid"), x.get("ask"), x.get("traded", True)
             s["ex"] = x.get("ex") or s.get("ex")
@@ -1564,6 +1589,34 @@ class Live:
                 s["new_bar"] = True
             s["bh"], s["bl"] = max(s["bh"], x["price"]), min(s["bl"], x["price"])
             s["prev_price"] = x["price"]
+
+    def backfill(self, bars_by_code: dict, now: datetime, ix_bars=None, ix_prev=None):
+        """盤中重啟時，用今天已經走完的 5 分 K 補回 K 棒、均價（VWAP）和大盤走勢：
+        不補的話重啟後均價、開盤 30 分低點、大盤狀態都從零算，訊號會跟回測對不起來。
+        bars_by_code：{代號: DataFrame(open/high/low/close/volume，台北時間)}，volume 用股數。"""
+        slot = now.replace(minute=now.minute - now.minute % 5, second=0, microsecond=0)
+        n = 0
+        for c, df in bars_by_code.items():
+            if df is None or df.empty or c in self.st:
+                continue
+            df = df[[ts.date() == now.date() for ts in df.index]]
+            rows = [(ts, r) for ts, r in df.iterrows() if ts.replace(tzinfo=TPE) < slot]
+            if not rows:
+                continue
+            lots = [float(r["volume"]) / 1000 for _, r in rows]
+            pv = sum(float(r["close"]) * v for (_, r), v in zip(rows, lots))
+            cv = sum(lots)
+            self.st[c] = {"pv": pv, "cv": cv, "last_vol": None, "range": None, "name": c, "bar_start": None,
+                          "bar_vol0": 0.0, "vwap": pv / cv if cv else float(rows[-1][1]["close"]),
+                          "bars": [{"t": ts.replace(tzinfo=TPE), "open": float(r["open"]), "high": float(r["high"]),
+                                    "low": float(r["low"]), "close": float(r["close"]), "vol": v}
+                                   for (ts, r), v in zip(rows, lots)]}
+            n += 1
+        if ix_bars is not None and ix_prev:
+            for ts, r in ix_bars.iterrows():
+                if ts.date() == now.date() and ts.replace(tzinfo=TPE) < slot:
+                    self.ix_series.setdefault((ts.hour, ts.minute), float(r["close"]) / ix_prev - 1)
+        print(f"盤中重啟：補回 {n} 檔今天的 5 分 K、大盤 {len(self.ix_series)} 個點")
 
     def refresh_index(self, now: datetime):
         """大盤狀態只用「已經走完的 5 分鐘」收盤算，跟回測（Yahoo 5 分 K 收盤）同一套：
@@ -1815,7 +1868,17 @@ class Live:
     def save(self, status_sent: bool):
         data = {"date": datetime.now(TPE).strftime("%Y%m%d"), "status_sent": status_sent, "swing_sent": self.swing_sent,
                 "done": ["|".join(k) for k in self.done], "opened": ["|".join(k) for k in self.opened],
-                "pos": {"|".join(k): v for k, v in self.pos.items()}}
+                "pos": {"|".join(k): v for k, v in self.pos.items()},
+                # 每檔今天的 K 棒和均價也存起來：盤中重啟時原樣接回，訊號才跟沒重啟時一樣
+                "st": {c: {"pv": x["pv"], "cv": x["cv"], "last_vol": x.get("last_vol"),
+                           # 還沒走完的那根 K 也存：重啟後接著算，不會少一根
+                           "cur": ([x["bar_start"].isoformat(), x["bo"], x["bh"], x["bl"], x["prev_price"], x["bar_vol0"]]
+                                   if x.get("bar_start") is not None and "bo" in x else None),
+                           "bars": [[b["t"].isoformat(), b["open"], b["high"], b["low"], b["close"], b.get("vol", 0)]
+                                    for b in x.get("bars", [])]}
+                       for c, x in self.st.items() if x.get("bars") or x.get("bar_start") is not None},
+                "ix": [[h, m, v] for (h, m), v in self.ix_series.items()],
+                "ix_otc": [[h, m, v] for (h, m), v in self.ix_series_otc.items()]}
         STATE_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
     def restore(self) -> bool:
@@ -1830,6 +1893,22 @@ class Live:
         self.done = {tuple(k.split("|")) for k in d.get("done", [])}
         self.opened = {tuple(k.split("|")) for k in d.get("opened", d.get("done", []))}
         self.pos = {tuple(k.split("|")): v for k, v in d.get("pos", {}).items()}
+        self.ix_series.update({(h, m): v for h, m, v in d.get("ix", [])})  # 大盤今天的走勢也接回
+        self.ix_series_otc.update({(h, m): v for h, m, v in d.get("ix_otc", [])})
+        for c, x in (d.get("st") or {}).items():
+            try:
+                bars = [{"t": datetime.fromisoformat(b[0]), "open": b[1], "high": b[2], "low": b[3], "close": b[4],
+                         "vol": b[5]} for b in x.get("bars", [])]
+                st = {"pv": x["pv"], "cv": x["cv"], "last_vol": x.get("last_vol"), "range": None, "name": c,
+                      "bar_start": None, "bar_vol0": 0.0, "bars": bars,
+                      "vwap": x["pv"] / x["cv"] if x["cv"] else (bars[-1]["close"] if bars else None)}
+                cur = x.get("cur")
+                if cur:
+                    st.update(bar_start=datetime.fromisoformat(cur[0]), bo=cur[1], bh=cur[2], bl=cur[3],
+                              prev_price=cur[4], bar_vol0=cur[5])
+                self.st[c] = st
+            except Exception as e:  # noqa: BLE001
+                print("接回 K 棒失敗：", c, e)
         print(f"接續今天狀態：已出過 {len(self.done)} 個訊號，持倉 {len(self.pos)} 筆")
         return bool(d.get("status_sent"))
 
@@ -1870,7 +1949,7 @@ class Live:
                              f"（{protect_text(p['protect'])}）")
                     p["stop"], p["moved"] = new, True
             if why:
-                ret = (px / p["entry"] - 1) if side == 1 else (p["entry"] / px - 1)
+                ret = (px / p["entry"] - 1) if side == 1 else (1 - px / p["entry"])  # 空單賺賠以進場金額計
                 send(f"{'✅' if ret - COST > 0 else '⛔'} 當沖出場｜{why}\n{p['name']} {p['entry']:.2f} → {px:.2f}"
                      f"\n約 {ret:+.2%}（扣成本 {ret - COST:+.2%}）")
                 code, _, nm = p["name"].partition(" ")
@@ -2053,6 +2132,17 @@ def live():
     bot.nq = each.get("NQ=F")
     asia_at = time.time()
     bot.restore()
+    t0 = datetime.now(TPE)
+    if (9, 5) <= (t0.hour, t0.minute) < EXIT_HHMM and enabled:  # 盤中才啟動（重啟）：補回今天已經走完的 K 棒
+        try:
+            ix_raw = _yahoo_today(["^TWII"]).get("^TWII")
+            ix_prev = None
+            if ix_raw is not None and not ix_raw.empty:
+                before = ix_raw[[ts.date() < t0.date() for ts in ix_raw.index]]
+                ix_prev = float(before["close"].iloc[-1]) if len(before) else None
+            bot.backfill(_yahoo_today(codes), t0, ix_raw, ix_prev)
+        except Exception as e:  # noqa: BLE001
+            print("盤中重啟補 K 棒失敗（照常盯盤）：", repr(e))
     status("\n".join(["⚡ 今日當沖啟用（09:00–13:15 盯盤）：" if enabled else "⚡ 今日當沖：沒有策略過關"]
                       + [f"・{NAMES[k]}：{label(k, v)}" for k, v in enabled.items()]
                       + ([f"🌙 隔日沖：13:20 發候選｜{ON.label(on_p)}"] if on_p else [])
