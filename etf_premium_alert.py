@@ -94,6 +94,54 @@ def parse(data):
     return out
 
 
+def live_prices(codes):
+    """用證交所個股即時報價核對 ETF 市價：淨值頁的「市價」欄偶爾停在昨收（12/11 00419A 市價寫 10.42，
+    實際已經跌到 9.6x，算出假的溢價 +8%）。有成交用成交價，沒成交用買賣價中間。"""
+    out = {}
+    chans = [f"tse_{c}.tw" for c in codes] + [f"otc_{c}.tw" for c in codes]
+    for k in range(0, len(chans), 40):
+        url = ("https://mis.twse.com.tw/stock/api/getStockInfo.jsp?json=1&delay=0&ex_ch="
+               + "|".join(chans[k:k + 40]) + f"&_={int(time.time() * 1000)}")
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0",
+                                                   "Referer": "https://mis.twse.com.tw/stock/index.jsp"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                j = json.loads(r.read().decode("utf-8"))
+        except Exception as e:  # noqa: BLE001
+            print("即時報價核對失敗：", e)
+            continue
+        for m in j.get("msgArray") or []:
+            c = str(m.get("c", "")).strip()
+            z = num(m.get("z"))
+            bid = num(str(m.get("b", "")).split("_")[0])
+            ask = num(str(m.get("a", "")).split("_")[0])
+            px = z if z and z > 0 else ((bid + ask) / 2 if bid and ask else None)
+            vol = num(m.get("v")) or 0
+            if c and px and vol > 0:  # 今天還沒成交的不算（市價就是昨收，沒意義）
+                out[c] = px
+    return out
+
+
+def verify(rows, codes):
+    """把候選 ETF 的市價換成即時成交價，重算折溢價；查不到今天成交的就拿掉。"""
+    if not codes:
+        return rows
+    live = live_prices(sorted(codes))
+    for c in codes:
+        r = rows.get(c)
+        if not r:
+            continue
+        px = live.get(c)
+        if px is None:
+            rows.pop(c, None)
+            continue
+        if abs(px / r["price"] - 1) > 0.005:
+            print(f"{c} 淨值頁市價 {r['price']} 跟即時成交 {px} 不一致，改用即時成交")
+        r["price"] = px
+        r["prem"] = (px / r["nav"] - 1) * 100
+    return rows
+
+
 def watched(code):
     if code in EXCLUDE:
         return False
@@ -461,6 +509,8 @@ def run_loop():
         t = now()
         quiet = (t.hour, t.minute) < QUIET_UNTIL
         first_batch = []
+        cand = {c for c, r in rows.items() if watched(c) and r["date"] == today and abs(r["prem"]) >= THRESHOLD * 0.5}
+        rows = verify(rows, cand)
         for code, r in rows.items():
             if not watched(code) or r["date"] != today:
                 continue  # 只用當日官方資料
