@@ -10,8 +10,8 @@ on:
       - "sectors.yaml"
       - ".github/workflows/strategy-optimize.yml"
   schedule:
-    # 每週六台北時間 09:37（UTC 01:37）用最近 3 年資料重新篩選，跟上盤勢變化
-    - cron: "37 1 * * 6"
+    # 每週五台北時間 19:37（UTC 11:37）用最近 3 年資料重新篩選，跟上盤勢變化
+    - cron: "37 11 * * 5"   # 週五 19:37（台北）：收盤後跑，避免週六發訊息
   workflow_dispatch:
     inputs:
       period:
