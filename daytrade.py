@@ -1466,6 +1466,9 @@ GLOBAL_LIVE = {"NQ=F": "那指期", "^N225": "日經", "^KS11": "韓綜合"}
 _GLOBAL_PREV: dict = {}
 
 
+NQ_BEAR = -0.003  # 那指期跌超過 0.3% 才算「偏弱」（12/15 顯示 -0.00% 也被當成偏弱）
+
+
 def weak_codes() -> set:
     """前一天收盤的空方觀察清單（弱勢股雷達分數最高的 20 檔）：一起放進盯盤股票池。"""
     try:
@@ -1490,7 +1493,7 @@ def short_morning_msg() -> str | None:
         print("國際盤抓取失敗：", e)
     mood = "、".join(f"{GLOBAL_LIVE.get(k, k)} {v:+.2%}" for k, v in each.items())
     nq = each.get("NQ=F")
-    bear = nq is not None and nq < 0
+    bear = nq is not None and nq <= NQ_BEAR
     lines = [f"🐻 今日空方觀察（{d.get('day', '?')} 收盤的弱勢股，前 {min(10, len(picks))} 檔）"]
     if mood:
         lines.append(f"國際盤：{mood}")
@@ -1847,7 +1850,7 @@ class Live:
                                 "ex": s.get("ex")}
         arrow = "🟥 做多" if side == 1 else "🟩 放空"
         size = SIZE.get(strat, BASE_SIZE)
-        careful = side == 1 and BIAS != "long" and ((self.nq is not None and self.nq < 0) or BIAS == "short")
+        careful = side == 1 and BIAS != "long" and ((self.nq is not None and self.nq <= NQ_BEAR) or BIAS == "short")
         if careful:
             size = size // 2
         msg = [f"⚡ 當沖訊號｜{NAMES[strat]}", f"{arrow} {name} @ {price:.2f}", f"停損 {stop:.2f}"]
