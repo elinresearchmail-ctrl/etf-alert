@@ -1823,7 +1823,8 @@ class Live:
             print(f"略過 {name}：{NAMES.get(strat, strat)} 今天已經做 {MAX_PER_DAY} 筆")
             return
         up, dn = limit_prices(s["prev"])
-        if side == -1 and (price >= up - tick(up) or (s.get("high") or 0) >= up):
+        seen_hi = max([s.get("high") or 0, s.get("bh") or 0] + [b["high"] for b in s.get("bars", [])])
+        if side == -1 and (price >= up - tick(up) or seen_hi >= up - tick(up)):  # 跟回測一樣：碰到漲停前一檔就算
             print(f"略過 {name}：今天碰過漲停，不放空")
             self.done.add((strat, c))
             return
@@ -1921,7 +1922,9 @@ class Live:
             s = self.st.get(key[1])
             if not s:
                 continue
-            px, side = s["price"], p["side"]
+            px, side = s.get("price"), p["side"]  # 重啟後還沒收到這檔的報價時沒有 price（12/15 模擬抓到會當掉）
+            if not px and closing and s.get("bars"):
+                px = s["bars"][-1]["close"]  # 收盤前還是沒報價：用最後一根 K 的收盤平倉，不留倉
             if not s.get("traded", True):  # 這一刻沒成交：出場價用實際買得到／賣得到的那一邊（空單回補看賣價、多單賣出看買價）
                 px = (s.get("ask") if side == -1 else s.get("bid")) or px
             if not px or px <= 0 or abs(px / p["entry"] - 1) > 0.25:  # 報價異常（0 或離譜跳動）就跳過這一輪
@@ -2189,11 +2192,18 @@ def live():
                 if st is None and "ORB" in enabled and (now.hour, now.minute) < (9, enabled["ORB"]["range_min"]):
                     bot.st.setdefault(c, {"pv": 0.0, "cv": 0.0, "last_vol": None, "bars": [], "bar_start": None,
                                           "bar_vol0": q[c]["vol"], "range": None, "name": q[c]["name"]})["started_before_range"] = True
-            bot.update(q, now)
-            if enabled:
-                bot.check(now, sent)
-            bot.manage(now, sent)
-            bot.save(status_sent)
+            try:  # 單次出錯不要讓整天的盯盤停掉：記下來、通知一次，下一輪照跑
+                bot.update(q, now)
+                if enabled:
+                    bot.check(now, sent)
+                bot.manage(now, sent)
+                bot.save(status_sent)
+            except Exception as e:  # noqa: BLE001
+                import traceback
+                traceback.print_exc()
+                if not getattr(bot, "_err_sent", False):
+                    S.send_telegram(f"⚠️ 當沖盯盤出錯（系統會繼續跑）：{e!r}", only_owner=True)
+                    bot._err_sent = True
             if on_pending and (now.hour, now.minute) >= (9, 1):  # 隔日沖：昨天買的今天賣
                 final = (now.hour, now.minute) >= EXIT_HHMM
                 if ON.live_exit({c: q[c] for c in on_pending if c in q}, now, sent, final=final):
