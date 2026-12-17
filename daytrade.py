@@ -2231,6 +2231,7 @@ def live():
             bot0.save(True)
 
     import overnight as ON
+    import rebound as RB
     on_p = ON.load_params()                       # 隔日沖：今天 13:20 要不要挑股
     on_book = ON._load_book()                     # 隔日沖：昨天買的，今天要賣
     on_pending = ON.pending_codes(datetime.now(TPE).date())  # 昨天買的＋鎖漲停續抱的
@@ -2257,11 +2258,12 @@ def live():
                     regime_line += (f"\n・自動開啟 {NAMES[k]}" + (f"（觀察中 {n}/{OBS_N} 筆，每筆 {m:+.2%}）" if stt == "obs" else "（已轉正式）"))
     except Exception as e:  # noqa: BLE001
         print("多空判斷失敗（照常盯盤）：", repr(e))
-    if not enabled and not on_p and not on_pending:
-        print("沒有任何當沖／隔日沖策略通過篩選，今天不發訊號")
-        status("⚡ 今日當沖：沒有策略通過篩選，今天不發當沖訊號（ETF 折溢價、波段照常）")
-        swing_morning(bot0, status_sent, wait=True)
-        return
+    rb_held = []
+    try:
+        rb_held = RB.held_codes()                 # 超跌搶反彈：持有中的（盯停損、第 5 天賣）
+    except Exception as e:  # noqa: BLE001
+        print("讀取搶反彈持有失敗：", repr(e))
+    # 超跌搶反彈每天 13:20 都要挑股，所以就算沒有當沖策略也跑完整天
     sectors = S.load_sectors()
     S.load_best_params()
     hot = set()
@@ -2270,7 +2272,7 @@ def live():
     except Exception as e:  # noqa: BLE001
         print("成交值排行抓取失敗：", e)
     codes = sorted((({c for cs in sectors.values() for c in cs} | hot | watch_codes() | weak_codes()) if enabled else set())
-                   | set(on_pending))
+                   | set(on_pending) | set(rb_held))
     print(f"盯盤 {len(codes)} 檔（成交值前 {TOP_N} 大 {len(hot)} 檔）")
     ctx, _ = daily_context(sectors)
     today = datetime.now(TPE).date()
@@ -2301,6 +2303,7 @@ def live():
                       + ([f"🌙 隔日沖：13:20 發候選｜{ON.label(on_p)}"] if on_p else [])
                       + ([f"🌙 昨天隔日沖 {len(on_pending)} 檔，今天{ON.EXIT_TXT.get((on_book.get('params') or {}).get('exit', 'open'), '').replace('隔天', '')}（開盤鎖漲停就續抱）"]
                          if on_pending else [])
+                      + [f"🔻 超跌搶反彈：13:20 發候選" + (f"｜持有 {len(rb_held)} 檔（{'、'.join(rb_held)}），盯 −{RB.STOP:.0%} 停損、滿 {RB.HOLD} 天 13:20 賣" if rb_held else "")]
                       + [f"🌏 費半昨晚 {bot.us:+.2%}" if bot.us is not None else "🌏 費半：抓不到",
                          "🌏 目前 " + ("｜".join(f"{GLOBAL_LIVE[k]} {v:+.2%}" for k, v in each.items()) or "抓不到"),
                          "🇺🇸 美股期貨（那指期）黑的時候：做多照發，但建議部位減半（保守）",
@@ -2357,6 +2360,12 @@ def live():
                 final = (now.hour, now.minute) >= EXIT_HHMM
                 if ON.live_exit({c: q[c] for c in on_pending if c in q}, now, sent, final=final):
                     on_pending = []
+            if rb_held and (now.hour, now.minute) >= (9, 1):  # 超跌搶反彈：盯停損
+                try:
+                    RB.live_manage({c: q[c] for c in rb_held if c in q}, now, sent)
+                    rb_held = RB.held_codes()
+                except Exception as e:  # noqa: BLE001
+                    print("搶反彈盯盤失敗：", repr(e))
         except Exception as e:  # noqa: BLE001  單次出錯不中斷整天
             print("loop error:", repr(e))
         if (now.hour, now.minute) >= EXIT_HHMM and not on_pending:
@@ -2364,13 +2373,20 @@ def live():
                 dt_summary(sent)
             except Exception as e:  # noqa: BLE001
                 print("當沖小結失敗：", repr(e))
-            if on_p:  # 隔日沖：等到 13:20 挑股
-                while (datetime.now(TPE).hour, datetime.now(TPE).minute) < (13, 20):
-                    time.sleep(20)
+            while (datetime.now(TPE).hour, datetime.now(TPE).minute) < (13, 20):  # 隔日沖、搶反彈都等到 13:20
+                time.sleep(20)
+            if on_p:
                 try:
                     ON.live_pick(mis_quotes, bot.mret_tse, sent, bot.mret_otc)
                 except Exception as e:  # noqa: BLE001
                     print("隔日沖挑股失敗：", repr(e))
+            try:  # 超跌搶反彈：先處理滿 5 天的賣出，再挑今天的候選
+                held = RB.held_codes()
+                if held:
+                    RB.live_manage(mis_quotes(held), datetime.now(TPE), sent)
+                RB.live_pick(mis_quotes, sent)
+            except Exception as e:  # noqa: BLE001
+                print("搶反彈挑股失敗：", repr(e))
             print("收工")
             return
         time.sleep(10)

@@ -1,6 +1,6 @@
 """隔日沖策略：收盤前買進當天最強的股票，隔天早上賣出。
 
-選股（當天 13:20 判斷，收盤前 13:25–13:30 買進）：
+選股（當天 13:20 判斷，13:20–13:25 盤中買進；紀錄用 13:20 的價格）：
   - 今天漲幅 ≥ up（4%／6%／8%）
   - 收在高檔：離當日高點不超過整根 K 棒的 near（10%／25%）
   - 量能放大：今天成交量 ≥ 前 5 日均量 × vol（1.5／2 倍）
@@ -341,7 +341,7 @@ def live_pick(mis_quotes, mret, send, mret_otc=None) -> int:
     if not picks:
         send("🌙 隔日沖：今天沒有符合條件的股票")
         return 0
-    lines = ["🌙 隔日沖候選（13:20）｜收盤前 13:25–13:30 買進", label(p)]
+    lines = ["🌙 隔日沖候選（13:20）｜13:20–13:25 盤中買進（13:25 後進入收盤集合競價）", label(p)]
     try:
         meta = json.loads(PARAMS_FILE.read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001

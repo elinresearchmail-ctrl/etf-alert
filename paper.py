@@ -27,6 +27,7 @@ BOOK = JDIR / "swing_book.json"
 SWING = JDIR / "swing.csv"
 DAYTRADE = JDIR / "daytrade.csv"
 OVERNIGHT = JDIR / "overnight.csv"
+REBOUND = JDIR / "rebound.csv"
 SWING_COLS = ["進場日", "出場日", "模式", "族群", "多", "空", "進場價", "出場價", "天數", "報酬", "損益", "原因"]
 MODE_NAME = {"多頭": "族群做多", "拉回": "強勢股拉回", "空頭": "族群放空", "配對": "多強空弱"}
 
@@ -226,6 +227,14 @@ def daily_report(today: date, events: list, p, i: int, nm, official_ok: bool) ->
         lines.append(f"合計：{_stats(rets)}｜每檔 {DT_SIZE / 1e4:g} 萬試算 {sum(rets) * DT_SIZE:+,.0f} 元")
     else:
         lines.append("今天沒有隔日沖出場")
+    rb = [r for r in _read_csv(REBOUND) if r["賣出日"] == str(today)]
+    if rb:
+        lines += ["", "🔻【超跌搶反彈】今天出場"]
+        for r in rb:
+            lines.append(f"{'✅' if float(r['扣成本報酬']) > 0 else '⛔'} {r['代號']} {r['名稱']} {r['買進價']}→{r['賣出價']}"
+                         f"（{r['買進日'][5:].replace('-', '/')} 買｜{r['原因']}）{float(r['扣成本報酬']):+.2%}")
+        rets = [float(r["扣成本報酬"]) for r in rb]
+        lines.append(f"合計：{_stats(rets)}｜每檔 20 萬試算 {sum(rets) * 200000:+,.0f} 元")
     lines += ["", f"📈【波段】（本金 {CAPITAL / 1e4:g} 萬紙上交易）"]
     if not official_ok:
         lines.append("⚠️ 官方收盤資料還沒出來，波段成績明天補算")
@@ -315,6 +324,11 @@ def weekly_report(today: date) -> str:
         lines.append(f"全部：{_stats(rets)}｜每檔 {DT_SIZE / 1e4:g} 萬試算 {sum(rets) * DT_SIZE:+,.0f} 元")
     else:
         lines.append("本週沒有隔日沖交易")
+    rb = [r for r in _read_csv(REBOUND) if a <= date.fromisoformat(r["賣出日"]) <= b]
+    if rb:
+        rets = [float(r["扣成本報酬"]) for r in rb]
+        lines += ["", "🔻【超跌搶反彈】", f"本週出場：{_stats(rets)}｜每檔 20 萬試算 {sum(rets) * 200000:+,.0f} 元",
+                  "  📐 回測對照：勝率約 35–40%｜每筆 +2.1～2.8%"]
     try:
         t = json.loads((S.ROOT / "overnight_params.json").read_text(encoding="utf-8"))["test"]
         lines.append(f"  📐 回測對照：勝率 {t['win']:.0%}｜每筆 {t['exp']:+.2%}")
@@ -346,6 +360,7 @@ def weekly_report(today: date) -> str:
     lines += ["", "【開始實測至今】",
               f"當沖：{_stats([float(r['扣成本報酬']) for r in alld])}",
               f"隔日沖：{_stats([float(r['扣成本報酬']) for r in _read_csv(OVERNIGHT) if date.fromisoformat(r['賣出日']) <= today])}",
+              f"超跌搶反彈：{_stats([float(r['扣成本報酬']) for r in _read_csv(REBOUND) if date.fromisoformat(r['賣出日']) <= today])}",
               f"波段：{_stats([float(r['報酬']) for r in alls])}｜已實現 {sum(float(r['損益']) for r in alls):+,.0f} 元",
               "", "實測成績用訊號價格計算，未含實際下單的滑價；樣本少時勝率波動大，至少看 4 週再判斷"]
     return "\n".join(lines)
