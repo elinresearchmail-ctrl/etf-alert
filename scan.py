@@ -176,6 +176,14 @@ def main():
                     S.send_telegram(msg, only_owner=False)
     except Exception as e:  # noqa: BLE001
         print("強勢股雷達失敗：", repr(e))
+    # ---- RSI 過低提醒（搶反彈前兆）
+    try:
+        import rebound as RB
+        msg = RB.oversold_report(rh, names, f"{last:%m/%d}")
+        if msg:
+            S.send_telegram(msg, only_owner=False)
+    except Exception as e:  # noqa: BLE001
+        print("RSI 過低提醒失敗：", repr(e))
 
 
 if __name__ == "__main__":

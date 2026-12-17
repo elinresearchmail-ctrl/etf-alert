@@ -154,3 +154,33 @@ def live_pick(mis_quotes, send) -> int:
               "回測勝率約 35–40%、每筆平均 +2.1～2.8%（常小賠停損，靠少數大反彈），一定要照停損、部位分散｜不構成投資建議"]
     send("\n".join(lines))
     return len(picks)
+
+
+def oversold_report(hist: dict, names: dict, day_label: str, top: int = 15) -> str | None:
+    """收盤後：RSI 過低提醒（可能是搶反彈的前兆）。列 RSI14 ≤30 的股票，標出離訊號還差什麼。"""
+    rows = []
+    for c, h in hist.items():
+        if h is None or len(h) < 30:
+            continue
+        val20 = float((h["close"] * h["volume"]).iloc[-20:].mean())
+        if val20 < MIN_VAL:
+            continue
+        closes = h["close"].values.astype(float)
+        r = _rsi(closes)
+        if not r <= 30:
+            continue
+        d5 = closes[-1] / closes[-6] - 1
+        red = h["close"].iloc[-1] > h["open"].iloc[-1]
+        hit = (r <= RSI_MAX or d5 <= -DROP5) and red
+        rows.append((r, c, h["close"].iloc[-1], d5, red, hit))
+    if not rows:
+        return None
+    rows.sort()
+    lines = [f"🔻 RSI 過低提醒 {day_label}｜RSI14 ≤30（近 20 日均成交值 ≥3 億）共 {len(rows)} 檔"]
+    for r, c, px, d5, red, hit in rows[:top]:
+        tag = ("✅ 今天符合搶反彈（RSI 低＋收紅 K）" if hit else
+               "⏳ 超跌但收黑 K，等收紅 K" if r <= RSI_MAX else "👀 接近超跌區（RSI 25–30）")
+        lines.append(f"  {c} {names.get(c, '')} {px:g}｜RSI {r:.1f}｜5 日 {d5:+.1%}｜{tag}")
+    lines += ["", f"說明：RSI ≤25 且當天收紅 K，13:20 會推「超跌搶反彈」（上市股，抱 5 天、停損 −{STOP:.0%}）",
+              "回測：RSI ≤25 隔天就買勝率只有 5 成出頭，要等收紅 K 再進、抱 3～5 天才有優勢｜不構成投資建議"]
+    return "\n".join(lines)
