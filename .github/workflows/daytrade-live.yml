@@ -36,20 +36,28 @@ jobs:
           path: /tmp/onbook
           key: on-book-${{ github.run_id }}
           restore-keys: on-book-
-      - name: 用比較新的隔日沖持股
+      - name: 用比較新的隔日沖／搶反彈持股
         run: |
-          [ -f /tmp/onbook/overnight_book.json ] || exit 0
           python - <<'PY'
           import json, pathlib
           a = pathlib.Path("/tmp/onbook/overnight_book.json"); b = pathlib.Path("journal/overnight_book.json")
-          ja = json.loads(a.read_text(encoding="utf-8"))
-          jb = json.loads(b.read_text(encoding="utf-8")) if b.exists() else {}
-          da, db = str(ja.get("date", "")), str(jb.get("date", ""))
-          # 備份比較新（GitHub 上的沒存到），或同一天但備份已經賣出、GitHub 上的還沒記到 → 用備份
-          if da > db or (da == db and ja.get("done") and not jb.get("done")):
-              b.parent.mkdir(exist_ok=True)
-              b.write_text(a.read_text(encoding="utf-8"), encoding="utf-8")
-              print("用備份的隔日沖持股：", da)
+          if a.exists():
+              ja = json.loads(a.read_text(encoding="utf-8"))
+              jb = json.loads(b.read_text(encoding="utf-8")) if b.exists() else {}
+              da, db = str(ja.get("date", "")), str(jb.get("date", ""))
+              # 備份比較新（GitHub 上的沒存到），或同一天但備份已經賣出、GitHub 上的還沒記到 → 用備份
+              if da > db or (da == db and ja.get("done") and not jb.get("done")):
+                  b.parent.mkdir(exist_ok=True)
+                  b.write_text(a.read_text(encoding="utf-8"), encoding="utf-8")
+                  print("用備份的隔日沖持股：", da)
+          a = pathlib.Path("/tmp/onbook/rebound_book.json"); b = pathlib.Path("journal/rebound_book.json")
+          if a.exists():
+              ja = json.loads(a.read_text(encoding="utf-8"))
+              jb = json.loads(b.read_text(encoding="utf-8")) if b.exists() else {}
+              if str(ja.get("saved", "")) > str(jb.get("saved", "")):  # 備份比較新 → 用備份
+                  b.parent.mkdir(exist_ok=True)
+                  b.write_text(a.read_text(encoding="utf-8"), encoding="utf-8")
+                  print("用備份的搶反彈持股：", ja.get("saved"))
           PY
       - uses: actions/cache/restore@v4
         with:
@@ -74,10 +82,12 @@ jobs:
         with:
           path: daytrade_state.json
           key: dt-state-${{ steps.day.outputs.d }}-${{ github.run_id }}
-      - name: 備份隔日沖持股
-        if: always() && steps.live.outputs.ran == '1' && hashFiles('journal/overnight_book.json') != ''
-        run: mkdir -p /tmp/onbook && cp journal/overnight_book.json /tmp/onbook/
-      - if: always() && steps.live.outputs.ran == '1' && hashFiles('journal/overnight_book.json') != ''
+      - name: 備份隔日沖／搶反彈持股
+        if: always() && steps.live.outputs.ran == '1' && (hashFiles('journal/overnight_book.json') != '' || hashFiles('journal/rebound_book.json') != '')
+        run: |
+          mkdir -p /tmp/onbook
+          for f in overnight_book.json rebound_book.json; do [ -f journal/$f ] && cp journal/$f /tmp/onbook/; done; true
+      - if: always() && steps.live.outputs.ran == '1' && (hashFiles('journal/overnight_book.json') != '' || hashFiles('journal/rebound_book.json') != '')
         uses: actions/cache/save@v4
         with:
           path: /tmp/onbook
@@ -88,7 +98,7 @@ jobs:
         if: always() && steps.live.outputs.ran == '1'
         run: |
           mkdir -p /tmp/j
-          for f in daytrade.csv overnight.csv overnight_book.json; do
+          for f in daytrade.csv overnight.csv overnight_book.json rebound.csv rebound_book.json; do
             if [ -f journal/$f ]; then cp journal/$f /tmp/j/; fi
           done
           ls /tmp/j | grep -q . || exit 0
@@ -100,7 +110,7 @@ jobs:
             mkdir -p journal
             python - <<'PY'
           import pathlib, shutil
-          for f in ("daytrade.csv", "overnight.csv"):
+          for f in ("daytrade.csv", "overnight.csv", "rebound.csv"):
               mine, repo = pathlib.Path("/tmp/j") / f, pathlib.Path("journal") / f
               if not mine.exists():
                   continue
@@ -113,13 +123,14 @@ jobs:
               add = [x for x in new[1:] if x.strip() and x not in have]
               repo.write_text("\n".join(old + add) + "\n", encoding="utf-8")
               print(f, "新增", len(add), "筆")
-          b = pathlib.Path("/tmp/j/overnight_book.json")
-          if b.exists():
-              shutil.copy(b, "journal/overnight_book.json")
+          for f in ("overnight_book.json", "rebound_book.json"):
+              b = pathlib.Path("/tmp/j") / f
+              if b.exists():
+                  shutil.copy(b, pathlib.Path("journal") / f)
           PY
             git add journal
             git diff --cached --quiet && { echo "沒有新紀錄"; break; }
-            git commit -q -m "update daytrade / overnight journal"
+            git commit -q -m "update daytrade / overnight / rebound journal"
             git push -q origin HEAD:main && { echo "存檔成功"; break; }
             echo "存檔第 $n 次失敗，重試"
             sleep $((5 + RANDOM % 15))
