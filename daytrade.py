@@ -28,7 +28,7 @@ import os
 import sys
 import time
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -44,8 +44,11 @@ LAST_ENTRY = (13, 0)                    # 13:00 以後不再進新單（離平�
 MAX_STOP = float(os.environ.get("DT_MAX_STOP", "0.03"))  # 當沖停損上限 3%（離進場價最多 3%）
 
 
-STOP_CAP = {"DIP": float(os.environ.get("DT_DIP_STOP", "0.045"))}  # 個別策略的停損上限（拉回做多要給低點空間）
-SIZE = {"DIP": 130000}                    # 建議部位：停損寬的策略部位小一點，讓每筆最大虧損差不多
+FLIP_DIP, FLIP_REL = 0.015, 0.02   # 翻紅提醒：大盤曾跌 1.5% 以上又翻紅；個股比大盤強 2% 以上
+FLIP_SL, FLIP_TP = 0.02, 0.03     # 提醒附的參考停損／停利（回測 48 組裡最好的一組）
+STOP_CAP = {"DIP": float(os.environ.get("DT_DIP_STOP", "0.045"))}
+STOP_CAP["DIPB"] = STOP_CAP["DIP"]  # 個別策略的停損上限（拉回做多要給低點空間）
+SIZE = {"DIP": 130000, "DIPB": 130000}                    # 建議部位：停損寬的策略部位小一點，讓每筆最大虧損差不多
 BASE_SIZE = 200000                        # 其他策略每筆 20 萬
 
 
@@ -158,8 +161,73 @@ GRIDS = {
 NAMES = {"ORB": "開盤區間突破", "LEAD": "強勢龍頭追價", "FADE": "翻黑空（衝高回落）", "FADE2": "急殺空（衝高回落）",
          "MOMO": "強勢股順勢做多",
          "DIP": "紅盤拉回轉強做多", "FADE_ALL": "翻黑空（不限族群備援）", "FADE3": "順勢急殺空",
-         "DIPBUY": "大漲急殺買進", "FADE4": "開低走低順勢空"}
-BASE_STRAT = {"FADE_ALL": "FADE", "FADE4": "FADE3"}  # 備援版用同一套規則，只是參數不同
+         "DIPBUY": "大漲急殺買進", "FADE4": "開低走低順勢空", "DIPB": "多頭日跳空拉回做多（觀察）"}
+BASE_STRAT = {"FADE_ALL": "FADE", "FADE4": "FADE3", "DIPB": "DIP"}
+
+# ---- 多頭日自動做多（觀察）
+# 前一天加權指數收盤站上月線＝多頭日，自動開啟下面的做多策略（不用手動改 bias.txt）。
+# 12/17 用 69 天 5 分 K＋證交所加權日線驗證：這組在多頭日前後兩段每筆 +0.55%／+0.24%（勝率 65%／53%），
+# 同一組在非多頭日每筆 −0.47%。2,528 組裡只有少數過關，可能是運氣，所以先當「觀察訊號」、不計成績；
+# 實盤累積 OBS_N 筆後：每筆平均 ≥ OBS_MIN 自動轉正式，否則自動關掉。
+OBS = {"DIPB": {"gap": 0.03, "start": "09:15", "exit": "hod", "end": "11:30", "sl": "low", "mexit": None,
+                "protect": None, "mkt": "high", "ext": None, "kbar": None}}
+OBS_BASE_NAME = {"DIPB": "多頭日跳空拉回做多"}
+OBS_N, OBS_MIN = 15, 0.002
+
+
+def taiex_closes(today: date) -> list[tuple[date, float]]:
+    """證交所加權指數每日收盤（本月＋前兩個月），失敗改用 Yahoo。只回傳 today 以前的交易日。"""
+    out = {}
+    try:
+        for back in (2, 1, 0):
+            y, m = today.year, today.month - back
+            while m <= 0:
+                y, m = y - 1, m + 12
+            j = json.loads(S._get_text(f"https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK?date={y}{m:02d}01&response=json"))
+            for r in j.get("data") or []:
+                yy, mm, dd = r[0].split("/")
+                out[date(int(yy) + 1911, int(mm), int(dd))] = float(r[4].replace(",", ""))
+            time.sleep(1)
+    except Exception as e:  # noqa: BLE001
+        print("證交所加權日線抓取失敗，改用 Yahoo：", repr(e))
+    if len(out) < 21:
+        try:
+            import yfinance as yf
+            df = yf.download("^TWII", period="3mo", interval="1d", progress=False, auto_adjust=False)
+            col = df["Close"]
+            col = col.iloc[:, 0] if getattr(col, "ndim", 1) > 1 else col
+            out = {ts.date(): float(v) for ts, v in col.dropna().items()}
+        except Exception as e:  # noqa: BLE001
+            print("Yahoo 加權日線也抓不到：", repr(e))
+    return sorted((d, v) for d, v in out.items() if d < today)
+
+
+def bull_regime(today: date):
+    """前一交易日加權收盤 > 20 日均線＝多頭日。回傳 (是否多頭, 收盤, 月線)；抓不到資料回傳 (None, None, None)。"""
+    xs = taiex_closes(today)
+    if len(xs) < 20:
+        return None, None, None
+    closes = [v for _, v in xs[-20:]]
+    ma20 = sum(closes) / 20
+    return closes[-1] > ma20, closes[-1], ma20
+
+
+def obs_status(key: str) -> tuple[str, int, float]:
+    """觀察策略的實盤紀錄：未滿 OBS_N 筆＝obs；滿了平均 ≥ OBS_MIN＝live，否則 off。"""
+    import csv
+    rets = []
+    if JOURNAL.exists():
+        with JOURNAL.open(encoding="utf-8") as f:
+            rets = [float(r["扣成本報酬"]) for r in csv.DictReader(f)
+                    if str(r.get("策略", "")).startswith(OBS_BASE_NAME[key])]
+    n, m = len(rets), (sum(rets) / len(rets) if rets else 0.0)
+    if n < OBS_N:
+        return "obs", n, m
+    return ("live" if m >= OBS_MIN else "off"), n, m
+
+
+def is_obs(strategy_name: str) -> bool:
+    return "觀察" in str(strategy_name)  # 備援版用同一套規則，只是參數不同
 TOP_N = int(os.environ.get("DT_TOP_N", "100"))   # 每天成交值前 N 大納入股票池
 
 
@@ -1550,6 +1618,8 @@ class Live:
         self.done: set = set()           # 今天已經做過的 (策略, 代號)
         self.opened: set = set()         # 今天真的進場的 (策略, 代號)：算一天筆數上限用
         self.swing_sent = False          # 今天 08:50 波段多方提醒發過了沒
+        self.flip_sent = False           # 今天「大盤跌深翻紅」提醒發過了沒
+        self.ix_low = 0.0                # 今天加權指數（5 分 K 收盤）最低漲跌幅
         self.hot: set = set()            # 前一天成交值前 N 大
         self.mret = None                 # 這一檔看的大盤狀態（上市＝加權、上櫃＝櫃買）
         self.mret_tse = None             # 加權指數狀態
@@ -1640,6 +1710,47 @@ class Live:
         otc = five(self.ix_series_otc)
         if otc is not None:
             self.mret_otc = otc
+
+    def flip_alert(self, now: datetime, send):
+        """大盤跌深翻紅提醒（12/16 V 轉那種盤）：加權指數 5 分 K 收盤曾跌 ≥FLIP_DIP，之後收回平盤以上，
+        12:00 前一天只發一次，列出當下比大盤強 ≥FLIP_REL、站上均價、還沒漲停的前 5 檔。
+        只是提醒、不是正式訊號：9 月以來 11 次翻紅有一半以上又翻黑（回測每筆約打平），不記進成績單。"""
+        if self.flip_sent:
+            return
+        slot = (now.hour, now.minute - now.minute % 5)
+        done = sorted((k, v) for k, v in
+                      {(h, m - m % 5): v for (h, m), v in sorted(self.ix_series.items())}.items() if k < slot)
+        if not done:
+            return
+        self.ix_low = min(self.ix_low, min(v for _, v in done))
+        (lh, lm), last = done[-1]
+        if (lh, lm) >= (12, 0) or self.ix_low > -FLIP_DIP or last <= 0:
+            return
+        self.flip_sent = True
+        otc = self.mret_otc[0] if self.mret_otc is not None else None
+        picks = []
+        for c, s in self.st.items():
+            px, prev, vw = s.get("price"), s.get("prev"), s.get("vwap")
+            if not px or not prev or not vw or px <= vw or not s.get("traded", True):
+                continue
+            up = limit_prices(prev)[0]
+            if px >= up - tick(up):  # 已經漲停（或差一檔）買不到，不列
+                continue
+            m = otc if s.get("ex") == "otc" and otc is not None else last
+            rel = px / prev - 1 - m
+            if rel >= FLIP_REL:
+                picks.append((s.get("pv", 0.0), c, s, px, px / prev - 1, rel))
+        picks.sort(key=lambda x: -x[0])  # 成交值大的優先（流動性）
+        lines = [f"🔄 大盤翻紅提醒｜加權今天最低 {self.ix_low:+.2%} → 現在 {last:+.2%}（{lh:02d}:{lm:02d} 收盤）",
+                 f"比大盤強 ≥{FLIP_REL:.0%}、站上均價、還沒漲停（成交值大的在前）："]
+        for _, c, s, px, r, rel in picks[:5]:
+            lines.append(f"  {c} {s.get('name', '')} {px:g}（{r:+.1%}，比大盤強 {rel:+.1%}）"
+                         f"｜停損 {to_tick(px * (1 - FLIP_SL), False):g}／停利 {to_tick(px * (1 + FLIP_TP), True):g}")
+        if not picks:
+            lines.append("  （目前沒有符合的個股）")
+        lines += ["⚠️ 只是提醒、不是正式訊號：9 月以來 11 次跌深翻紅，一半以上之後又翻黑，回測每筆約打平。",
+                  "要做請小部位、照停損；大盤再跌回平盤下就出場。不記入成績單｜不構成投資建議"]
+        send("\n".join(lines))
 
     def xok(self, strat, side):
         ext = self.enabled[strat].get("ext")
@@ -1734,7 +1845,7 @@ class Live:
                                    "｜現股當沖先賣")
             # ---- DIPBUY（大漲急殺買進）
             prm = self.enabled.get("DIPBUY")
-            if prm and not any((k, c) in self.done for k in ("DIP", "DIPBUY")) and (9, 30) <= hm <= (12, 30) \
+            if prm and not any((k, c) in self.done for k in ("DIP", "DIPB", "DIPBUY")) and (9, 30) <= hm <= (12, 30) \
                     and s.get("prev"):
                 bars = s.get("bars") or []
                 pbh = bars[-2]["high"] if len(bars) > 1 else None
@@ -1743,24 +1854,27 @@ class Live:
                     px = s["price"]
                     self.open("DIPBUY", c, 1, px, px * (1 - prm["sl"]), px * (1 + prm["tp"]), send, name,
                               note="大漲盤急殺後，大盤開始回升｜強勢股拉回後突破前一根高點")
-            # ---- DIP（紅盤拉回轉強做多）
-            prm = self.enabled.get("DIP")
-            if prm and ("DIP", c) not in self.done and s.get("open") and s["open"] >= s["prev"] * (1 + prm["gap"]):
-                if bar["close"] < s["vwap"]:
-                    s["dipped"] = True
-                elif s.get("dipped") and _hm(prm["start"]) <= hm <= _hm(prm.get("end") or "13:00") and s["price"] > s["vwap"] \
-                        and mkt_ok(self.mret, 1, prm["mkt"]) and self.xok("DIP", 1):
-                    up_px, _ = limit_prices(s["prev"])
-                    if s["price"] < up_px * 0.985:
-                        if prm["exit"] != "vwap":
-                            tgt = dip_target(prm["exit"], s["price"], s["high"])
-                            if tgt is not None:
-                                stp = s["price"] * (2 - tgt / s["price"]) if prm.get("sl") == "sym" else s["low"] * 0.998
-                                self.open("DIP", c, 1, s["price"], stp, tgt, send, name,
-                                          note=f"拉回後站回 VWAP｜停利＝{DIP_EXIT_NAME[prm['exit']]}")
-                        else:
-                            self.open("DIP", c, 1, s["price"], max(s["low"] * 0.998, s["vwap"] * 0.985), None, send, name,
-                                      note="拉回後站回 VWAP｜再跌破 VWAP 出場", vwap_exit=True)
+            # ---- DIP（紅盤拉回轉強做多）／DIPB（多頭日自動開啟的同一套規則，觀察中）
+            for dk in ("DIP", "DIPB"):
+                prm = self.enabled.get(dk)
+                if not prm or any((k, c) in self.done for k in ("DIP", "DIPB")):
+                    continue
+                if s.get("open") and s["open"] >= s["prev"] * (1 + prm["gap"]):
+                    if bar["close"] < s["vwap"]:
+                        s["dipped"] = True
+                    elif s.get("dipped") and _hm(prm["start"]) <= hm <= _hm(prm.get("end") or "13:00") and s["price"] > s["vwap"] \
+                            and mkt_ok(self.mret, 1, prm["mkt"]) and self.xok(dk, 1):
+                        up_px, _ = limit_prices(s["prev"])
+                        if s["price"] < up_px * 0.985:
+                            if prm["exit"] != "vwap":
+                                tgt = dip_target(prm["exit"], s["price"], s["high"])
+                                if tgt is not None:
+                                    stp = s["price"] * (2 - tgt / s["price"]) if prm.get("sl") == "sym" else s["low"] * 0.998
+                                    self.open(dk, c, 1, s["price"], stp, tgt, send, name,
+                                              note=f"拉回後站回 VWAP｜停利＝{DIP_EXIT_NAME[prm['exit']]}")
+                            else:
+                                self.open(dk, c, 1, s["price"], max(s["low"] * 0.998, s["vwap"] * 0.985), None, send, name,
+                                          note="拉回後站回 VWAP｜再跌破 VWAP 出場", vwap_exit=True)
             # ---- MOMO（強勢股順勢做多）
             prm = self.enabled.get("MOMO")
             if prm and ("MOMO", c) not in self.done and c in self.hot and hm >= _hm(prm["start"]) \
@@ -1854,7 +1968,8 @@ class Live:
         careful = side == 1 and BIAS != "long" and ((self.nq is not None and self.nq <= NQ_BEAR) or BIAS == "short")
         if careful:
             size = size // 2
-        msg = [f"⚡ 當沖訊號｜{NAMES[strat]}", f"{arrow} {name} @ {price:.2f}", f"停損 {stop:.2f}"]
+        obs = is_obs(NAMES.get(strat, ""))
+        msg = [f"{'👀 觀察訊號' if obs else '⚡ 當沖訊號'}｜{NAMES[strat]}", f"{arrow} {name} @ {price:.2f}", f"停損 {stop:.2f}"]
         if target:
             msg.append(f"停利 {target:.2f}")
         if note:
@@ -1866,11 +1981,13 @@ class Live:
         if careful:
             msg.append(f"⚠️ 美股期貨偏弱（那指期 {self.nq:+.2%}）：保守操作，部位減半")
         msg.append(f"建議部位約 {size / 1e4:g} 萬（停損最多虧約 {size * abs(stop / price - 1):,.0f} 元）")
+        if obs:
+            msg.append(f"👀 多頭日自動開啟、觀察中：不計入當沖成績；累積 {OBS_N} 筆後自動決定轉正式或關閉")
         msg.append("13:15 前一律平倉｜僅為規則訊號，不構成投資建議")
         send("\n".join(msg))
 
     def save(self, status_sent: bool):
-        data = {"date": datetime.now(TPE).strftime("%Y%m%d"), "status_sent": status_sent, "swing_sent": self.swing_sent,
+        data = {"date": datetime.now(TPE).strftime("%Y%m%d"), "status_sent": status_sent, "swing_sent": self.swing_sent, "flip_sent": self.flip_sent,
                 "done": ["|".join(k) for k in self.done], "opened": ["|".join(k) for k in self.opened],
                 "pos": {"|".join(k): v for k, v in self.pos.items()},
                 # 每檔今天的 K 棒和均價也存起來：盤中重啟時原樣接回，訊號才跟沒重啟時一樣
@@ -1894,6 +2011,7 @@ class Live:
         if d.get("date") != datetime.now(TPE).strftime("%Y%m%d"):
             return False
         self.swing_sent = bool(d.get("swing_sent"))
+        self.flip_sent = bool(d.get("flip_sent"))
         self.done = {tuple(k.split("|")) for k in d.get("done", [])}
         self.opened = {tuple(k.split("|")) for k in d.get("opened", d.get("done", []))}
         self.pos = {tuple(k.split("|")): v for k, v in d.get("pos", {}).items()}
@@ -1956,7 +2074,7 @@ class Live:
                     p["stop"], p["moved"] = new, True
             if why:
                 ret = (px / p["entry"] - 1) if side == 1 else (1 - px / p["entry"])  # 空單賺賠以進場金額計
-                send(f"{'✅' if ret - COST > 0 else '⛔'} 當沖出場｜{why}\n{p['name']} {p['entry']:.2f} → {px:.2f}"
+                send(f"{'✅' if ret - COST > 0 else '⛔'} 當沖出場{'（觀察）' if is_obs(NAMES.get(key[0], '')) else ''}｜{why}\n{p['name']} {p['entry']:.2f} → {px:.2f}"
                      f"\n約 {ret:+.2%}（扣成本 {ret - COST:+.2%}）")
                 code, _, nm = p["name"].partition(" ")
                 try:
@@ -1980,9 +2098,18 @@ def dt_summary(send):
     if not rows:
         send("📋 今日當沖小結：今天沒有當沖交易")
         return
-    rets = [float(r["扣成本報酬"]) for r in rows]
     size = lambda r: SIZE.get(next((k for k, v in NAMES.items() if v == r["策略"]), ""), BASE_SIZE)  # noqa: E731
     lines = [f"📋 今日當沖小結 {today[5:].replace('-', '/')}"]
+    obs_rows = [r for r in rows if is_obs(r["策略"])]
+    rows = [r for r in rows if not is_obs(r["策略"])]
+    for r in obs_rows:
+        lines.append(f"👀 {r['策略']}｜{r['方向']} {r['代號']} {r['名稱']} {r['進場價']}→{r['出場價']}"
+                     f"（{r['進場時間']}–{r['出場時間']}）{float(r['扣成本報酬']):+.2%}｜{r['原因']}（不計成績）")
+    if not rows:
+        lines.append("正式訊號：今天沒有當沖交易")
+        send("\n".join(lines))
+        return
+    rets = [float(r["扣成本報酬"]) for r in rows]
     for r in rows:
         lines.append(f"{'✅' if float(r['扣成本報酬']) > 0 else '⛔'} {r['策略']}｜{r['方向']} {r['代號']} {r['名稱']}"
                      f" {r['進場價']}→{r['出場價']}（{r['進場時間']}–{r['出場時間']}）{float(r['扣成本報酬']):+.2%}｜{r['原因']}")
@@ -2110,6 +2237,26 @@ def live():
     enabled = {}
     if PARAMS_FILE.exists():
         enabled = {k: v["params"] for k, v in json.loads(PARAMS_FILE.read_text(encoding="utf-8")).get("strategies", {}).items()}
+    regime_line = None
+    try:  # 多頭日自動開啟觀察中的做多策略（不用手動設 bias.txt）
+        bull, ixc, ma20 = bull_regime(datetime.now(TPE).date())
+        if bull is None:
+            regime_line = "📊 多空判斷：抓不到加權日線，今天不開多頭日策略"
+        else:
+            regime_line = (f"📊 多空判斷：昨天加權 {ixc:,.0f} {'站上' if bull else '在'}月線 {ma20:,.0f}"
+                           f"{'' if bull else ' 之下'} → {'多頭日' if bull else '非多頭日'}")
+            for k, prm in OBS.items():
+                stt, n, m = obs_status(k)
+                if stt == "off":
+                    regime_line += f"\n・{OBS_BASE_NAME[k]}：觀察 {n} 筆每筆 {m:+.2%}，沒過門檻已自動關閉"
+                    continue
+                if stt == "live":
+                    NAMES[k] = OBS_BASE_NAME[k]
+                if bull:
+                    enabled[k] = prm
+                    regime_line += (f"\n・自動開啟 {NAMES[k]}" + (f"（觀察中 {n}/{OBS_N} 筆，每筆 {m:+.2%}）" if stt == "obs" else "（已轉正式）"))
+    except Exception as e:  # noqa: BLE001
+        print("多空判斷失敗（照常盯盤）：", repr(e))
     if not enabled and not on_p and not on_pending:
         print("沒有任何當沖／隔日沖策略通過篩選，今天不發訊號")
         status("⚡ 今日當沖：沒有策略通過篩選，今天不發當沖訊號（ETF 折溢價、波段照常）")
@@ -2158,7 +2305,8 @@ def live():
                          "🌏 目前 " + ("｜".join(f"{GLOBAL_LIVE[k]} {v:+.2%}" for k, v in each.items()) or "抓不到"),
                          "🇺🇸 美股期貨（那指期）黑的時候：做多照發，但建議部位減半（保守）",
                          f"停損最多 {MAX_STOP:.0%}（拉回做多 {stop_cap('DIP'):.1%}）｜漲停或碰過漲停的股票不放空｜大盤紅盤又在創高時不放空（可做多）｜空單停損最高：今天漲幅 +{SHORT_STOP_MAX:.0%}",
-                         "訊號出現才會通知，沒訊號代表條件沒到"]))
+                         "訊號出現才會通知，沒訊號代表條件沒到"]
+                      + ([regime_line] if regime_line else [])))
     bot.save(status_sent)
     sent = lambda text: S.send_telegram(text)  # noqa: E731  發給所有訂閱者
 
@@ -2196,6 +2344,7 @@ def live():
                 bot.update(q, now)
                 if enabled:
                     bot.check(now, sent)
+                bot.flip_alert(now, sent)
                 bot.manage(now, sent)
                 bot.save(status_sent)
             except Exception as e:  # noqa: BLE001

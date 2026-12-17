@@ -202,6 +202,11 @@ def daily_report(today: date, events: list, p, i: int, nm, official_ok: bool) ->
     lines = [f"📒 今日實測成績 {today:%m/%d}"]
     dt = [r for r in _read_csv(DAYTRADE) if r["日期"] == str(today)]
     lines += ["", "⚡【當沖】"]
+    obs = [r for r in dt if "觀察" in str(r["策略"])]
+    dt = [r for r in dt if "觀察" not in str(r["策略"])]
+    for r in obs:
+        lines.append(f"👀 {r['策略']}｜{r['方向']} {r['代號']} {r['名稱']} {r['進場價']}→{r['出場價']}"
+                     f" {float(r['扣成本報酬']):+.2%}（觀察，不計成績）")
     if dt:
         rets = [float(r["扣成本報酬"]) for r in dt]
         for r in dt:
@@ -278,6 +283,10 @@ def weekly_report(today: date) -> str:
     lines = [f"📊 本週實測成績 {a:%m/%d}–{b:%m/%d}"]
     dt = [r for r in _read_csv(DAYTRADE) if a <= date.fromisoformat(r["日期"]) <= b]
     lines += ["", "⚡【當沖】"]
+    obs = [r for r in dt if "觀察" in str(r["策略"])]
+    dt = [r for r in dt if "觀察" not in str(r["策略"])]
+    if obs:
+        lines.append(f"👀 觀察中（不計成績）：{_stats([float(r['扣成本報酬']) for r in obs])}")
     if dt:
         rets = [float(r["扣成本報酬"]) for r in dt]
         pnl = sum(float(r["扣成本報酬"]) * dt_size(r["策略"]) for r in dt)
