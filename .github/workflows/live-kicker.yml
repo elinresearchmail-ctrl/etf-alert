@@ -1,0 +1,52 @@
+name: 當沖盤中訊號・準時啟動
+
+# GitHub 的排程在早上 07:30–09:00 常延遲 1–3 小時（12/18 盤中程式 10 點多才啟動，漏掉 10:20 的空單訊號）。
+# 這個工作改在清晨人少的時段排程：哪一個先開始，就等到 07:38，
+# 如果「當沖盤中訊號」今天還沒在跑，就用 workflow_dispatch 直接叫它起來（手動觸發不受排程延遲影響）。
+on:
+  schedule:
+    - cron: "17 20 * * 0-4"   # 台北 04:17（週一到週五）
+    - cron: "23 21 * * 0-4"   # 台北 05:23
+    - cron: "7 22 * * 0-4"    # 台北 06:07
+    - cron: "52 22 * * 0-4"   # 台北 06:52
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: live-kicker
+  cancel-in-progress: false
+
+jobs:
+  kick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: 等到 07:38，確認盤中程式有沒有在跑，沒有就叫起來
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          DOW=$(TZ=Asia/Taipei date +%u)
+          [ "$DOW" -gt 5 ] && { echo "週末不用"; exit 0; }
+          HM=$(TZ=Asia/Taipei date +%H%M)
+          if [ "$((10#$HM))" -ge 1300 ]; then echo "已經過 13:00，不用叫"; exit 0; fi
+          # 等到台北 07:38
+          NOW=$(date +%s)
+          TARGET=$(TZ=Asia/Taipei date -d "$(TZ=Asia/Taipei date +%Y-%m-%d) 07:38" +%s)
+          if [ "$NOW" -lt "$TARGET" ]; then echo "等 $(( (TARGET-NOW)/60 )) 分鐘"; sleep $((TARGET-NOW)); fi
+          TODAY_UTC=$(TZ=Asia/Taipei date -d "$(TZ=Asia/Taipei date +%Y-%m-%d) 00:00" -u +%Y-%m-%dT%H:%M:%SZ)
+          # 今天（台北時間 00:00 之後）有沒有正在跑或排隊中的「當沖盤中訊號」
+          N=$(gh api "repos/$REPO/actions/workflows/daytrade-live.yml/runs?created=>=$TODAY_UTC&per_page=50" \
+                --jq '[.workflow_runs[] | select(.status=="in_progress" or .status=="queued")] | length')
+          echo "今天在跑／排隊中的盤中程式：$N"
+          if [ "$N" -gt 0 ]; then
+            # 排隊中但還沒開始的不算真的在跑；只有 in_progress 才放心
+            R=$(gh api "repos/$REPO/actions/workflows/daytrade-live.yml/runs?created=>=$TODAY_UTC&per_page=50" \
+                  --jq '[.workflow_runs[] | select(.status=="in_progress")] | length')
+            [ "$R" -gt 0 ] && { echo "已經在跑，不用叫"; exit 0; }
+          fi
+          gh workflow run daytrade-live.yml --repo "$REPO" --ref main
+          echo "已叫起當沖盤中訊號（$(TZ=Asia/Taipei date +%H:%M)）"
