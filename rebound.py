@@ -156,8 +156,8 @@ def live_pick(mis_quotes, send) -> int:
     return len(picks)
 
 
-def oversold_report(hist: dict, names: dict, day_label: str, top: int = 15) -> str | None:
-    """收盤後：RSI 過低提醒（可能是搶反彈的前兆）。列 RSI14 ≤30 的股票，標出離訊號還差什麼。"""
+def oversold_rows(hist: dict) -> list:
+    """RSI14 ≤30 的股票：[(rsi, 代號, 收盤, 5日漲跌, 收紅K, 符合搶反彈)]，RSI 低的在前。"""
     rows = []
     for c, h in hist.items():
         if h is None or len(h) < 30:
@@ -173,9 +173,19 @@ def oversold_report(hist: dict, names: dict, day_label: str, top: int = 15) -> s
         red = h["close"].iloc[-1] > h["open"].iloc[-1]
         hit = (r <= RSI_MAX or d5 <= -DROP5) and red
         rows.append((r, c, h["close"].iloc[-1], d5, red, hit))
+    rows.sort()
+    return rows
+
+
+def oversold_tag(r: float, hit: bool) -> str:
+    return "符合搶反彈" if hit else "收黑K，等收紅K" if r <= RSI_MAX else "接近超跌區"
+
+
+def oversold_report(hist: dict, names: dict, day_label: str, top: int = 15, rows: list | None = None) -> str | None:
+    """收盤後：RSI 過低提醒（可能是搶反彈的前兆）。列 RSI14 ≤30 的股票，標出離訊號還差什麼。"""
+    rows = oversold_rows(hist) if rows is None else rows
     if not rows:
         return None
-    rows.sort()
     lines = [f"🔻 RSI 過低提醒 {day_label}｜RSI14 ≤30（近 20 日均成交值 ≥3 億）共 {len(rows)} 檔"]
     for r, c, px, d5, red, hit in rows[:top]:
         tag = ("✅ 今天符合搶反彈（RSI 低＋收紅 K）" if hit else

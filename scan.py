@@ -177,13 +177,24 @@ def main():
     except Exception as e:  # noqa: BLE001
         print("強勢股雷達失敗：", repr(e))
     # ---- RSI 過低提醒（搶反彈前兆）
+    rsi_rows, rsi_names = [], {}
     try:
         import rebound as RB
-        msg = RB.oversold_report(rh, names, f"{last:%m/%d}")
+        rsi_rows, rsi_names = RB.oversold_rows(rh), names
+        msg = RB.oversold_report(rh, names, f"{last:%m/%d}", rows=rsi_rows)
         if msg:
             S.send_telegram(msg, only_owner=False)
     except Exception as e:  # noqa: BLE001
         print("RSI 過低提醒失敗：", repr(e))
+    # ---- 收盤漲停榜（最早漲停排前面、帶族群、區分一字鎖／鎖死沒開／打開又鎖回）
+    lu = None
+    try:
+        import limitup as LU
+        lu = LU.collect(f"{today:%m/%d}")
+        if lu:
+            S.send_telegram(LU.text(lu), only_owner=False)
+    except Exception as e:  # noqa: BLE001
+        print("漲停榜失敗：", repr(e))
 
 
 if __name__ == "__main__":
