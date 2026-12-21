@@ -181,16 +181,43 @@ def oversold_tag(r: float, hit: bool) -> str:
     return "符合搶反彈" if hit else "收黑K，等收紅K" if r <= RSI_MAX else "接近超跌區"
 
 
+def overbought_rows(hist: dict) -> list:
+    """RSI14 ≥85、近 20 日均成交值 ≥3 億：[(rsi, 代號, 收盤, 20日漲跌)]，RSI 高的在前。"""
+    rows = []
+    for c, h in hist.items():
+        if h is None or len(h) < 30:
+            continue
+        if float((h["close"] * h["volume"]).iloc[-20:].mean()) < MIN_VAL:
+            continue
+        closes = h["close"].values.astype(float)
+        r = _rsi(closes)
+        if r >= 85:
+            rows.append((r, c, closes[-1], closes[-1] / closes[-21] - 1 if len(closes) > 21 else float("nan")))
+    rows.sort(reverse=True)
+    return rows
+
+
 def oversold_report(hist: dict, names: dict, day_label: str, top: int = 15, rows: list | None = None) -> str | None:
-    """收盤後：RSI 過低提醒（可能是搶反彈的前兆）。列 RSI14 ≤30 的股票，標出離訊號還差什麼。"""
+    """收盤後：RSI 過高／過低提醒。
+    過高（12/21 用 2 年上市日線統計）：RSI 70–85 之後 10 天平均還漲 2%，不是賣訊；85 以上回檔變深，
+    90 以上 5 天內下跌機率 63%、10 天內回檔超過 8% 的機率 71%。
+    過低：RSI ≤25 且收紅 K，13:20 推超跌搶反彈。"""
     rows = oversold_rows(hist) if rows is None else rows
-    if not rows:
+    high = overbought_rows(hist)
+    if not rows and not high:
         return None
-    lines = [f"🔻 RSI 過低提醒 {day_label}｜RSI14 ≤30（近 20 日均成交值 ≥3 億）共 {len(rows)} 檔"]
-    for r, c, px, d5, red, hit in rows[:top]:
-        tag = ("✅ 今天符合搶反彈（RSI 低＋收紅 K）" if hit else
-               "⏳ 超跌但收黑 K，等收紅 K" if r <= RSI_MAX else "👀 接近超跌區（RSI 25–30）")
-        lines.append(f"  {c} {names.get(c, '')} {px:g}｜RSI {r:.1f}｜5 日 {d5:+.1%}｜{tag}")
-    lines += ["", f"說明：RSI ≤25 且當天收紅 K，13:20 會推「超跌搶反彈」（上市股，抱 5 天、停損 −{STOP:.0%}）",
-              "回測：RSI ≤25 隔天就買勝率只有 5 成出頭，要等收紅 K 再進、抱 3～5 天才有優勢｜不構成投資建議"]
+    lines = [f"🌡 RSI 過高／過低提醒 {day_label}（近 20 日均成交值 ≥3 億）"]
+    if high:
+        lines += ["", f"🔥 過熱 RSI14 ≥85：{len(high)} 檔"]
+        for r, c, px, d20 in high[:top]:
+            tag = "🔥 極度過熱（≥90）：歷史上 5 天內下跌機率 63%" if r >= 90 else "⚠️ 過熱：回檔幅度開始變大，不追高"
+            lines.append(f"  {c} {names.get(c, '')} {px:g}｜RSI {r:.1f}｜20 日 {d20:+.0%}｜{tag}")
+    if rows:
+        lines += ["", f"🔻 超跌 RSI14 ≤30：{len(rows)} 檔"]
+        for r, c, px, d5, red, hit in rows[:top]:
+            tag = ("✅ 今天符合搶反彈（RSI 低＋收紅 K）" if hit else
+                   "⏳ 超跌但收黑 K，等收紅 K" if r <= RSI_MAX else "👀 接近超跌區（RSI 25–30）")
+            lines.append(f"  {c} {names.get(c, '')} {px:g}｜RSI {r:.1f}｜5 日 {d5:+.1%}｜{tag}")
+    lines += ["", "說明：RSI 70–85 是強勢延續區（之後 10 天平均還漲約 2%），85 以上才算過熱、90 以上極度過熱",
+              f"RSI ≤25 且當天收紅 K，13:20 會推「超跌搶反彈」（上市股，抱 5 天、停損 −{STOP:.0%}）｜不構成投資建議"]
     return "\n".join(lines)
