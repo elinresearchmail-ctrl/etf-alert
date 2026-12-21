@@ -4,6 +4,9 @@ on:
   schedule:
     # 台北時間週一到週五 15:23（UTC 07:23），證交所收盤資料公布後
     - cron: "23 7 * * 1-5"
+    # 備援：GitHub 排程常延遲或跳過（12/21 15:23 那次沒發），晚一點再排兩次；今天已經發過的會自動跳過
+    - cron: "47 8 * * 1-5"    # 台北 16:47
+    - cron: "13 10 * * 1-5"   # 台北 18:13
   workflow_dispatch:
 
 permissions:
@@ -15,7 +18,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -33,7 +36,7 @@ jobs:
         if: always()
         run: |
           [ -d journal ] || exit 0
-          mkdir -p /tmp/j && for f in swing_book.json swing.csv weak_watch.json; do cp journal/$f /tmp/j/ 2>/dev/null || true; done
+          mkdir -p /tmp/j && for f in swing_book.json swing.csv weak_watch.json scan_done.txt; do cp journal/$f /tmp/j/ 2>/dev/null || true; done
           git config user.name "etf-alert-bot"
           git config user.email "etf-alert-bot@users.noreply.github.com"
           git fetch -q origin main
