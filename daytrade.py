@@ -1285,6 +1285,16 @@ def optimize():
              f"門檻：訓練 ≥{min_train} 筆、驗證 ≥{min_test} 筆；兩段每筆都要賺 ≥{min_exp:.1%}（留給滑價）、勝率都要 ≥{min_win:.0%}、"
              f"盈虧比都要 ≥{MIN_PF:g}（避免賺小賠大）；驗證期套用實盤上限（同時 {MAX_OPEN} 檔、一天 {MAX_PER_DAY} 筆）重算也要過關"]
     chosen, all_res = {}, []
+    # 換參數門檻（12/19 驗證）：昨天用的組合今天重算還過關就沿用，不過關才換。
+    # 用 11/09–12/18 模擬「每晚重新最佳化」隔天的實際成績：每晚重選 每筆 +0.45%（盈虧比 0.83）；
+    # 舊的還過關就沿用 每筆 +0.53%（盈虧比 1.19），參數不會天天跳、實盤跟回測比較對得起來。
+    prev_prm = {}
+    if PARAMS_FILE.exists():
+        try:
+            prev_prm = {k: v["params"] for k, v in json.loads(PARAMS_FILE.read_text(encoding="utf-8")).get("strategies", {}).items()}
+        except Exception:  # noqa: BLE001
+            pass
+    same = lambda a, b: json.dumps(a, sort_keys=True, default=str) == json.dumps(b, sort_keys=True, default=str)  # noqa: E731
     for strat, grid in GRIDS.items():
         rows = []
         for combo in itertools.product(*grid.values()):
@@ -1309,8 +1319,12 @@ def optimize():
         # 實盤只做得到最早的幾筆，那幾筆不一定好（12/09 檢查：紅盤拉回做多全部算 +0.03%，套上限變 -0.36%）
         cap_ok = lambda r: (r["cap"]["n"] >= CAP_MIN_TRADES and r["cap"]["exp"] >= min_exp  # noqa: E731
                             and r["cap"]["win"] >= min_win and pf_ok(r["cap"]))
-        best = next((r for r in ok if r["test"]["n"] >= min_test and r["test"]["exp"] >= min_exp
-                     and r["test"]["win"] >= min_win and pf_ok(r["test"]) and cap_ok(r)), None)
+        passes = lambda r: (r["test"]["n"] >= min_test and r["test"]["exp"] >= min_exp  # noqa: E731
+                            and r["test"]["win"] >= min_win and pf_ok(r["test"]) and cap_ok(r))
+        best = next((r for r in ok if passes(r)), None)
+        kept = next((r for r in ok if strat in prev_prm and same(r["prm"], prev_prm[strat]) and passes(r)), None)
+        if kept:
+            best = kept
         lines += ["", f"【{NAMES[strat]}】{len(rows)} 組，訓練期過關 {len(ok)} 組"]
         if not ok:  # 沒過關也列出最接近的 3 組，看是筆數不夠還是虧錢
             near = sorted(rows, key=lambda r: -r["train"]["exp"] if r["train"]["n"] else 9)[:3]
@@ -1334,15 +1348,15 @@ def optimize():
                       f"   驗證（套實盤上限）{fmt(r['cap'])}"]
         if best:
             chosen[strat] = best
-            lines += [f"🏆 採用：{label(strat, best['prm'])}",
+            lines += [f"🏆 採用{'（沿用昨天的設定，重算仍過關）' if kept else ''}：{label(strat, best['prm'])}",
                       f"   訓練 {fmt(best['train'])}", f"   驗證 {fmt(best['test'])}",
                       f"   驗證（套實盤上限）{fmt(best['cap'])}"]
             if strat == "FADE" and best["prm"]["only_weak"]:
                 # 採用的只空起跌族群：沒有起跌族群的日子（例如族群剛轉強、大盤卻急殺）會整天沒空單，
                 # 所以另外挑一組「不限族群」的當備援，一樣要訓練、驗證都過關
-                backup = next((r for r in ok if not r["prm"]["only_weak"] and r["test"]["n"] >= min_test
-                               and r["test"]["exp"] >= min_exp and r["test"]["win"] >= min_win and pf_ok(r["test"])
-                               and cap_ok(r)), None)
+                backup = next((r for r in ok if not r["prm"]["only_weak"] and "FADE_ALL" in prev_prm
+                               and same(r["prm"], prev_prm["FADE_ALL"]) and passes(r)), None) or \
+                    next((r for r in ok if not r["prm"]["only_weak"] and passes(r)), None)
                 if backup:
                     chosen["FADE_ALL"] = backup
                     lines += [f"🛟 備援（不限族群，沒有起跌族群時也能空）：{label(strat, backup['prm'])}",
@@ -1969,7 +1983,8 @@ class Live:
         if careful:
             size = size // 2
         obs = is_obs(NAMES.get(strat, ""))
-        msg = [f"{'👀 觀察訊號' if obs else '⚡ 當沖訊號'}｜{NAMES[strat]}", f"{arrow} {name} @ {price:.2f}", f"停損 {stop:.2f}"]
+        msg = [f"{'👀 觀察訊號' if obs else '⚡ 當沖訊號'}｜{NAMES[strat]}", f"{arrow} {name} @ {price:.2f}",
+               f"停損 {stop:.2f}｜進場後馬上掛觸價{'買進' if side == -1 else '賣出'}單（{'≥' if side == -1 else '≤'}{stop:.2f}），急拉急殺時比等通知少賠"]
         if target:
             msg.append(f"停利 {target:.2f}")
         if note:

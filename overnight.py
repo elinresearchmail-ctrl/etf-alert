@@ -213,12 +213,25 @@ def optimize():
     test_ok = lambda r: (r["test"]["n"] >= min_test and r["test"]["exp"] >= min_exp  # noqa: E731
                          and r["test"]["win"] >= min_win)
     best = next((r for r in ok if test_ok(r)), None)
+    # 換參數門檻（12/21）：昨天用的組合重算還合格就沿用，不合格才換。
+    # 12/19 觀察版從「量≥1.5倍」（實測 28 筆每筆 +1.34%）跳成「量≥2.8倍、大盤收紅」，條件太嚴、12/21 一檔都沒有
+    prev_p = None
+    if PARAMS_FILE.exists():
+        try:
+            prev_p = json.loads(PARAMS_FILE.read_text(encoding="utf-8")).get("params")
+        except Exception:  # noqa: BLE001
+            pass
+    same = lambda a, b: json.dumps(a, sort_keys=True, default=str) == json.dumps(b, sort_keys=True, default=str)  # noqa: E731
+    kept = next((r for r in ok if prev_p and same(r["p"], prev_p) and test_ok(r)), None)
+    if kept:
+        best = kept
     watch = None
     if not best:  # 你要保留隔日沖：沒有正式過關時，挑「訓練期至少不賠、驗證期過關」的當觀察版照發
         cand = [r for r in rows if r["train"]["n"] >= min_train and r["train"]["exp"] > 0
                 and r["train"]["win"] >= min_win and test_ok(r)]
         cand.sort(key=ranker(cand))
-        watch = cand[0] if cand else None
+        watch = next((r for r in cand if prev_p and same(r["p"], prev_p)), None) or (cand[0] if cand else None)
+        kept = watch if (watch and prev_p and same(watch["p"], prev_p)) else None
     d0, d1, d2 = F["ret"].index[25], F["ret"].index[split], F["ret"].index[n - 1]
     lines = [f"🌙 隔日沖策略篩選（{len(rows)} 組，股票池＝成交值前 {POOL_N} 大）",
              f"訓練 {d0:%Y/%m/%d}–{d1:%Y/%m/%d}｜驗證 {d1:%Y/%m/%d}–{d2:%Y/%m/%d}",
@@ -248,13 +261,13 @@ def optimize():
             mark, tail = ("✅" if good else "❌"), ""
         lines += [f"{mark} {label(r['p'])}{tail}", f"   訓練 {fmt(r['train'])}", f"   驗證 {fmt(r['test'])}"]
     if best:
-        lines += [f"🏆 採用：{label(best['p'])}", f"   訓練 {fmt(best['train'])}", f"   驗證 {fmt(best['test'])}",
+        lines += [f"🏆 採用{'（沿用昨天的設定，重算仍過關）' if kept else ''}：{label(best['p'])}", f"   訓練 {fmt(best['train'])}", f"   驗證 {fmt(best['test'])}",
                   "", "✅ 每天 13:20 發隔日沖候選，隔天開盤後發出場結果"]
         PARAMS_FILE.write_text(json.dumps({"params": best["p"], "label": label(best["p"]), "train": best["train"],
                                            "test": best["test"], "updated": str(datetime.now(TPE).date())},
                                           ensure_ascii=False, indent=1), encoding="utf-8")
     elif watch:
-        lines += [f"👀 觀察用（沒正式過關，照你的要求保留）：{label(watch['p'])}",
+        lines += [f"👀 觀察用（沒正式過關，照你的要求保留{'；沿用昨天的設定' if kept else ''}）：{label(watch['p'])}",
                   f"   訓練 {fmt(watch['train'])}", f"   驗證 {fmt(watch['test'])}",
                   "", f"⚠️ 訓練期每筆只賺 {watch['train']['exp']:+.2%}（門檻 {min_exp:.1%}），扣掉滑價可能打平；"
                       "13:20 照發候選，建議小部位，看實測成績再決定"]

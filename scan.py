@@ -11,6 +11,8 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 
 import paper
+import os
+
 import sector_strategy as S
 
 TPE = timezone(timedelta(hours=8))
@@ -25,9 +27,16 @@ def load_names() -> dict[str, str]:
     return names
 
 
+DONE = S.ROOT / "journal" / "scan_done.txt"   # 今天掃描發過了（排程補跑時不重發）
+
+
 def main():
     if not S.is_trading_day(datetime.now(TPE)):
         print("今天休市，不掃描")
+        return
+    today0 = str(datetime.now(TPE).date())
+    if os.environ.get("GITHUB_EVENT_NAME") == "schedule" and DONE.exists() and DONE.read_text().strip() == today0:
+        print("今天已經掃描發過了，不重發")
         return
     sectors = S.load_sectors()
     tuned = S.load_best_params()
@@ -195,6 +204,8 @@ def main():
             S.send_telegram(LU.text(lu), only_owner=False)
     except Exception as e:  # noqa: BLE001
         print("漲停榜失敗：", repr(e))
+    DONE.parent.mkdir(exist_ok=True)
+    DONE.write_text(today0)
 
 
 if __name__ == "__main__":
