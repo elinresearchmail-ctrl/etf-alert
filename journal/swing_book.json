@@ -1,5 +1,38 @@
 {
- "pending": [],
+ "pending": [
+  {
+   "sector": "工業電腦",
+   "mode": "拉回",
+   "long": [
+    "3594"
+   ],
+   "short": null,
+   "target": 53.0,
+   "stop": 0.045,
+   "size": {
+    "long": {
+     "3594": 0.2
+    },
+    "short": {}
+   }
+  },
+  {
+   "sector": "IC設計",
+   "mode": "拉回",
+   "long": [
+    "3443"
+   ],
+   "short": null,
+   "target": 7245.0,
+   "stop": 0.045,
+   "size": {
+    "long": {
+     "3443": 0.2
+    },
+    "short": {}
+   }
+  }
+ ],
  "open": [],
- "last": "2026-12-18"
+ "last": "2026-12-21"
 }
