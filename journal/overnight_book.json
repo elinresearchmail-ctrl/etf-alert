@@ -1,1 +1,1 @@
-{"date": "2026-12-23", "picks": [], "params": {"up": 0.04, "near": 0.25, "vol": 2.0, "limit": "exclude", "mkt": "up", "exit": "open", "minv": 3000}, "carry": []}
+{"date": "2026-12-24", "params": {"up": 0.06, "near": 0.25, "vol": 1.5, "limit": "exclude", "mkt": null, "exit": "open", "minv": 3000}, "carry": [], "picks": []}
