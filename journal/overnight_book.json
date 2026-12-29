@@ -1,1 +1,1 @@
-{"date": "2026-12-28", "picks": [], "params": {"up": 0.06, "near": 0.1, "vol": 2.8, "limit": "exclude", "mkt": "up", "exit": "open", "minv": 3000}, "carry": []}
+{"date": "2026-12-29", "params": {"up": 0.06, "near": 0.25, "vol": 1.5, "limit": "exclude", "mkt": null, "exit": "open", "minv": 3000}, "carry": [], "picks": [{"code": "2353", "name": "宏碁", "price": 31.075000000000003, "buy": "2026-12-29"}, {"code": "3022", "name": "威強電", "price": 102.25, "buy": "2026-12-29"}, {"code": "2312", "name": "金寶", "price": 25.775, "buy": "2026-12-29"}]}
